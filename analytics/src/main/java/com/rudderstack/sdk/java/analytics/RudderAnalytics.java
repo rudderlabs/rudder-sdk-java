@@ -383,7 +383,7 @@ public class RudderAnalytics {
               .registerTypeAdapter(Date.class, new ISO8601DateAdapter()) //
               .create();
 
-      HttpUrl resolvedEndpoint = uploadURL != null ? uploadURL : endpoint;
+      HttpUrl resolvedEndpoint = endpoint != null ? endpoint : uploadURL;
       if (resolvedEndpoint == null) {
         throw new IllegalStateException(
             "dataPlaneUrl must be configured via setDataPlaneUrl(String) or setUploadURL(String).");

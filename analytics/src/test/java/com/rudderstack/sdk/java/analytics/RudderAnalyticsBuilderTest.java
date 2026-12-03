@@ -3,7 +3,6 @@ package com.rudderstack.sdk.java.analytics;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
@@ -369,17 +368,47 @@ public class RudderAnalyticsBuilderTest {
   }
 
   @Test
-  public void shouldPrioritizeUploadURLOverEndpoint() {
-    RudderAnalytics.Builder fresh = RudderAnalytics.builder("foo");
-    fresh
-        .endpoint("https://dataplane.example.com")
-        .setUploadURL("https://dummy.url/api/v1/rudderstack/")
-        .build();
-    String expectedURL = "https://dummy.url/api/v1/rudderstack/";
+  public void shouldPrioritizeDataPlaneUrlOverUploadURLWhenBothAreValid() throws Exception {
+    java.util.concurrent.atomic.AtomicReference<String> requestedUrl =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+    okhttp3.OkHttpClient capturingClient =
+        new okhttp3.OkHttpClient.Builder()
+            .addInterceptor(
+                chain -> {
+                  requestedUrl.set(chain.request().url().toString());
+                  latch.countDown();
+                  return new okhttp3.Response.Builder()
+                      .request(chain.request())
+                      .protocol(okhttp3.Protocol.HTTP_1_1)
+                      .code(200)
+                      .message("OK")
+                      .body(okhttp3.ResponseBody.create(null, "{}"))
+                      .build();
+                })
+            .build();
 
-    assertEquals(expectedURL, fresh.uploadURL.toString());
-    assertEquals(expectedURL, fresh.endpoint.toString());
-    assertNotEquals("https://dataplane.example.com/v1/batch", fresh.endpoint.toString());
+    RudderAnalytics.Builder fresh = RudderAnalytics.builder("foo");
+    RudderAnalytics analytics =
+        fresh
+            .setDataPlaneUrl("https://dataplane.example.com/prefix")
+            .setUploadURL("https://dummy.url/api/v1/rudderstack/")
+            .client(capturingClient)
+            .flushQueueSize(1)
+            .build();
+    try {
+      String expectedURL = "https://dataplane.example.com/prefix/v1/batch";
+      assertEquals(expectedURL, fresh.endpoint.toString());
+      assertEquals("https://dummy.url/api/v1/rudderstack/", fresh.uploadURL.toString());
+
+      analytics.enqueue(
+          com.rudderstack.sdk.java.analytics.messages.TrackMessage.builder("test").userId("u1"));
+      analytics.flush();
+      assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+      assertEquals(expectedURL, requestedUrl.get());
+    } finally {
+      analytics.shutdown();
+    }
   }
 
   @Test
