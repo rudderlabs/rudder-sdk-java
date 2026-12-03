@@ -19,7 +19,7 @@ public class RudderAnalyticsBuilderTest {
 
   @Before
   public void setUp() {
-    builder = RudderAnalytics.builder("foo");
+    builder = RudderAnalytics.builder("foo").setDataPlaneUrl("https://dataplane.example.com");
   }
 
   @Test
@@ -282,61 +282,112 @@ public class RudderAnalyticsBuilderTest {
   }
 
   @Test
+  public void buildFailsWithoutDataPlaneUrlOrUploadURL() {
+    try {
+      RudderAnalytics.builder("foo").build();
+      fail("Should fail when neither dataPlaneUrl nor uploadURL is configured");
+    } catch (IllegalStateException e) {
+      assertThat(e).hasMessageContaining("dataPlaneUrl");
+    }
+  }
+
+  @Test
+  public void invalidDataPlaneUrl() {
+    for (String invalid : new String[] {"not-a-url", "https://", "ftp://dataplane.example.com"}) {
+      try {
+        RudderAnalytics.builder("foo").setDataPlaneUrl(invalid);
+        fail("Should fail for invalid dataPlaneUrl: " + invalid);
+      } catch (IllegalArgumentException e) {
+        assertThat(e).hasMessageContaining("dataPlaneUrl");
+      }
+    }
+  }
+
+  @Test
+  public void invalidUploadURL() {
+    for (String invalid : new String[] {"not-a-url", "https://", "ftp://dataplane.example.com/v1/batch"}) {
+      try {
+        RudderAnalytics.builder("foo").setUploadURL(invalid);
+        fail("Should fail for invalid uploadURL: " + invalid);
+      } catch (IllegalArgumentException e) {
+        assertThat(e).hasMessageContaining("uploadURL");
+      }
+    }
+  }
+
+  @Test
   public void buildsWithValidEndpoint() {
-    RudderAnalytics analytics = builder.endpoint("https://hosted.rudderlabs.com").build();
+    RudderAnalytics analytics =
+        RudderAnalytics.builder("foo").endpoint("https://dataplane.example.com").build();
     assertThat(analytics).isNotNull();
   }
 
   @Test
   public void buildsWithValidDataPlaneUrl() {
-    RudderAnalytics analytics = builder.setDataPlaneUrl("https://hosted.rudderlabs.com").build();
+    RudderAnalytics analytics =
+        RudderAnalytics.builder("foo").setDataPlaneUrl("https://dataplane.example.com").build();
     assertThat(analytics).isNotNull();
   }
 
   @Test
   public void buildsCorrectEndpoint() {
-    builder.endpoint("https://hosted.rudderlabs.com");
-    String expectedURL = "https://hosted.rudderlabs.com/v1/batch";
-    assertEquals(expectedURL, builder.endpoint.toString());
+    RudderAnalytics.Builder fresh = RudderAnalytics.builder("foo");
+    fresh.endpoint("https://dataplane.example.com");
+    String expectedURL = "https://dataplane.example.com/v1/batch";
+    assertEquals(expectedURL, fresh.endpoint.toString());
   }
 
   @Test
   public void buildsCorrectDataPlaneUrl() {
-    builder.setDataPlaneUrl("https://hosted.rudderlabs.com");
-    String expectedURL = "https://hosted.rudderlabs.com/v1/batch";
-    assertEquals(expectedURL, builder.endpoint.toString());
+    RudderAnalytics.Builder fresh = RudderAnalytics.builder("foo");
+    fresh.setDataPlaneUrl("https://dataplane.example.com");
+    assertEquals("https://dataplane.example.com/v1/batch", fresh.endpoint.toString());
+
+    fresh.setDataPlaneUrl("https://dataplane.example.com/");
+    assertEquals("https://dataplane.example.com/v1/batch", fresh.endpoint.toString());
+
+    fresh.setDataPlaneUrl("https://dataplane.example.com/sub");
+    assertEquals("https://dataplane.example.com/sub/v1/batch", fresh.endpoint.toString());
+
+    fresh.setDataPlaneUrl("https://dataplane.example.com/sub/");
+    assertEquals("https://dataplane.example.com/sub/v1/batch", fresh.endpoint.toString());
   }
 
   @Test
   public void buildsWithValidUploadURL() {
-    RudderAnalytics analytics = builder.setUploadURL("https://example.com/v2/batch/").build();
+    RudderAnalytics analytics =
+        RudderAnalytics.builder("foo").setUploadURL("https://example.com/v2/batch/").build();
     assertThat(analytics).isNotNull();
   }
 
   @Test
   public void buildsCorrectEndpointWithUploadURL() {
-    builder.setUploadURL("https://dummy.url/api/v1/rudderstack/").build();
+    RudderAnalytics.Builder fresh = RudderAnalytics.builder("foo");
+    fresh.setUploadURL("https://dummy.url/api/v1/rudderstack/").build();
     String expectedURL = "https://dummy.url/api/v1/rudderstack/";
-    assertEquals(expectedURL, builder.endpoint.toString());
+    assertEquals(expectedURL, fresh.endpoint.toString());
   }
 
   @Test
   public void shouldPrioritizeUploadURLOverEndpoint() {
-    builder
-        .endpoint("this wont be set anyway")
+    RudderAnalytics.Builder fresh = RudderAnalytics.builder("foo");
+    fresh
+        .endpoint("https://dataplane.example.com")
         .setUploadURL("https://dummy.url/api/v1/rudderstack/")
         .build();
     String expectedURL = "https://dummy.url/api/v1/rudderstack/";
 
-    assertEquals(expectedURL, builder.uploadURL.toString());
-    assertNotEquals("this wont be set anyway", builder.endpoint.toString());
+    assertEquals(expectedURL, fresh.uploadURL.toString());
+    assertEquals(expectedURL, fresh.endpoint.toString());
+    assertNotEquals("https://dataplane.example.com/v1/batch", fresh.endpoint.toString());
   }
 
   @Test
   public void buildsCorrectURLWithUploadURL() {
-    builder.setUploadURL("https://example.com/v2/batch/").build();
+    RudderAnalytics.Builder fresh = RudderAnalytics.builder("foo");
+    fresh.setUploadURL("https://example.com/v2/batch/").build();
     String expectedURL = "https://example.com/v2/batch/";
-    assertEquals(expectedURL, builder.uploadURL.toString());
+    assertEquals(expectedURL, fresh.uploadURL.toString());
   }
 
   @Test
