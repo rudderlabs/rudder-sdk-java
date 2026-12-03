@@ -4,7 +4,6 @@ import static com.rudderstack.sdk.java.analytics.internal.FlushMessage.POISON;
 import static com.rudderstack.sdk.java.analytics.internal.StopMessage.STOP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
@@ -19,6 +18,7 @@ import static org.mockito.MockitoAnnotations.openMocks;
 
 import com.rudderstack.sdk.java.analytics.Callback;
 import com.rudderstack.sdk.java.analytics.Log;
+import com.rudderstack.sdk.java.analytics.RudderHttpException;
 import com.rudderstack.sdk.java.analytics.TestUtils.MessageBuilderTest;
 import com.rudderstack.sdk.java.analytics.http.RudderService;
 import com.rudderstack.sdk.java.analytics.internal.AnalyticsClient.BatchUploadTask;
@@ -510,16 +510,14 @@ public class RudderAnalyticsClientTest {
     // DEFAULT_RETRIES == maxRetries
     // tries 11(one normal run + 10 retries) even though default is 50 in AnalyticsClient.java
     verify(rudderService, times(11)).upload(null, batch);
-    verify(callback)
-            .failure(
-                    eq(trackMessage),
-                    argThat(
-                            new ArgumentMatcher<IOException>() {
-                              @Override
-                              public boolean matches(IOException exception) {
-                                return exception.getMessage().equals("11 retries exhausted");
-                              }
-                            }));
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(429);
+    assertThat(httpError.getStatusText()).isEqualTo("Too Many Requests");
+    assertThat(httpError.getReason()).isEqualTo("Not Found");
+    assertThat(httpError.getMessage()).contains("11 retries exhausted");
   }
 
   @Test
@@ -542,18 +540,14 @@ public class RudderAnalyticsClientTest {
     batchUploadTask.run();
 
     // DEFAULT_RETRIES == maxRetries
-    // tries 11(one normal run + 10 retries)
+    // tries 4 (one normal run + 3 retries)
     verify(rudderService, times(4)).upload(null, batch);
-    verify(callback)
-            .failure(
-                    eq(trackMessage),
-                    argThat(
-                            new ArgumentMatcher<IOException>() {
-                              @Override
-                              public boolean matches(IOException exception) {
-                                return exception.getMessage().equals("4 retries exhausted");
-                              }
-                            }));
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(429);
+    assertThat(httpError.getMessage()).contains("4 retries exhausted");
   }
 
   @Test
@@ -667,16 +661,109 @@ public class RudderAnalyticsClientTest {
 
     // runs once but never retries
     verify(rudderService, times(1)).upload(null, batch);
-    verify(callback)
-            .failure(
-                    eq(trackMessage),
-                    argThat(
-                            new ArgumentMatcher<IOException>() {
-                              @Override
-                              public boolean matches(IOException exception) {
-                                return exception.getMessage().equals("1 retries exhausted");
-                              }
-                            }));
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(429);
+    assertThat(httpError.getMessage()).contains("1 retries exhausted");
+  }
+
+  @Test
+  public void reportsHttpStatusCodeTextAndServerReasonOnTerminalFailure() {
+    AnalyticsClient client = newClient();
+    TrackMessage trackMessage = TrackMessage.builder("foo").userId("bar").build();
+    Batch batch = batchFor(trackMessage);
+
+    Response<ResponseBody> failResponse =
+        Response.error(
+            401, ResponseBody.create(null, "{\"error\":\"Invalid Write Key\"}"));
+    when(rudderService.upload(null, batch)).thenReturn(Calls.response(failResponse));
+
+    BatchUploadTask batchUploadTask = new BatchUploadTask(client, BACKO, batch, DEFAULT_RETRIES);
+    batchUploadTask.run();
+
+    verify(rudderService, times(1)).upload(null, batch);
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(401);
+    assertThat(httpError.getStatusText()).isEqualTo("Unauthorized");
+    assertThat(httpError.getReason()).isEqualTo("Invalid Write Key");
+    assertThat(httpError.getMessage())
+        .contains("401")
+        .contains("Unauthorized")
+        .contains("Invalid Write Key");
+  }
+
+  @Test
+  public void reportsNestedJsonReasonAndTransportCauseOnRetryExhaustion() {
+    AnalyticsClient client = newClient();
+    TrackMessage first = TrackMessage.builder("first").userId("bar").build();
+    Batch firstBatch = batchFor(first);
+
+    when(rudderService.upload(null, firstBatch))
+        .thenAnswer(
+            invocation ->
+                Calls.response(
+                    Response.error(
+                        503,
+                        ResponseBody.create(
+                            null, "{\"error\":{\"message\":\"backend overloaded\"}}"))));
+
+    new BatchUploadTask(client, BACKO, firstBatch, 1).run();
+
+    ArgumentCaptor<Throwable> firstFailure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(first), firstFailure.capture());
+    assertThat(firstFailure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) firstFailure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(503);
+    assertThat(httpError.getStatusText()).isEqualTo("Service Unavailable");
+    assertThat(httpError.getReason()).isEqualTo("backend overloaded");
+
+    TrackMessage second = TrackMessage.builder("second").userId("bar").build();
+    Batch secondBatch = batchFor(second);
+    IOException networkError = new IOException("connection refused");
+    when(rudderService.upload(null, secondBatch)).thenAnswer(invocation -> Calls.failure(networkError));
+
+    new BatchUploadTask(client, BACKO, secondBatch, 1).run();
+
+    ArgumentCaptor<Throwable> secondFailure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(second), secondFailure.capture());
+    assertThat(secondFailure.getValue())
+        .isInstanceOf(IOException.class)
+        .hasCause(networkError)
+        .hasMessageContaining("connection refused");
+  }
+
+  @Test
+  public void stopsRetryCycleWhenNextBackoffExceedsBudget() {
+    AnalyticsClient client = newClient();
+    TrackMessage trackMessage = TrackMessage.builder("foo").userId("bar").build();
+    Batch batch = batchFor(trackMessage);
+    Backo slowBacko = Backo.builder().base(TimeUnit.SECONDS, 5).cap(TimeUnit.SECONDS, 10).build();
+
+    when(rudderService.upload(null, batch))
+        .thenAnswer(
+            invocation ->
+                Calls.response(
+                    Response.error(
+                        503, ResponseBody.create(null, "{\"message\":\"upstream unavailable\"}"))));
+
+    long startNanos = System.nanoTime();
+    BatchUploadTask task = new BatchUploadTask(client, slowBacko, batch, 3, 50);
+    task.run();
+    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+    assertThat(elapsedMillis).isLessThan(1000L);
+    verify(rudderService, times(1)).upload(null, batch);
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(503);
+    assertThat(httpError.getReason()).isEqualTo("upstream unavailable");
   }
 /*
   *
