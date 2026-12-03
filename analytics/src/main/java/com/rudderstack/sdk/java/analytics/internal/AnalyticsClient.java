@@ -31,12 +31,16 @@ import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -76,6 +80,18 @@ public class AnalyticsClient {
   private final ScheduledExecutorService flushScheduler;
   private final AtomicBoolean isShutDown;
   private final Future<?> looperFuture;
+  private final Set<PendingRetry> pendingRetries = ConcurrentHashMap.newKeySet();
+
+  private static final class PendingRetry {
+    final Batch batch;
+    final Exception lastFailure;
+    final AtomicBoolean claimed = new AtomicBoolean(false);
+
+    PendingRetry(Batch batch, Exception lastFailure) {
+      this.batch = batch;
+      this.lastFailure = lastFailure;
+    }
+  }
 
   public static AnalyticsClient create(
       HttpUrl uploadUrl,
@@ -246,6 +262,7 @@ public class AnalyticsClient {
 
       // we can shutdown the flush scheduler without worrying
       flushScheduler.shutdownNow();
+      failPendingRetries();
 
       waitForLooperCompletion();
       shutdownAndWait(looperExecutor, "looper");
@@ -253,6 +270,100 @@ public class AnalyticsClient {
 
       log.print(
           VERBOSE, "Analytics client shut down in %s ms", (System.currentTimeMillis() - start));
+    }
+  }
+
+  private void notifyFailureCallbacks(Batch batch, Exception exception) {
+    for (Message message : batch.batch()) {
+      for (Callback callback : callbacks) {
+        try {
+          callback.failure(message, exception);
+        } catch (RuntimeException callbackException) {
+          log.print(
+              ERROR,
+              callbackException,
+              "Failure callback threw for message %s.",
+              message.messageId());
+        }
+      }
+    }
+  }
+
+  private void failPendingRetries() {
+    for (PendingRetry pending : new ArrayList<>(pendingRetries)) {
+      if (pending.claimed.compareAndSet(false, true)) {
+        pendingRetries.remove(pending);
+        notifyFailureCallbacks(pending.batch, pending.lastFailure);
+      }
+    }
+  }
+
+  private ScheduledFuture<?> scheduleCallCancellation(
+      final Call<ResponseBody> call, long delayMillis) {
+    if (delayMillis <= 0 || isShutDown.get()) {
+      return null;
+    }
+    try {
+      return flushScheduler.schedule(
+          new Runnable() {
+            @Override
+            public void run() {
+              call.cancel();
+            }
+          },
+          delayMillis,
+          TimeUnit.MILLISECONDS);
+    } catch (RejectedExecutionException ignored) {
+      return null;
+    }
+  }
+
+  private boolean scheduleDelayedRetry(
+      final Batch batch,
+      final Backo backo,
+      final int remainingRetries,
+      final long maxRetryCycleMillis,
+      long delayMillis,
+      final Exception lastFailure) {
+    if (isShutDown.get()) {
+      return false;
+    }
+    final PendingRetry pending = new PendingRetry(batch, lastFailure);
+    pendingRetries.add(pending);
+    try {
+      flushScheduler.schedule(
+          new Runnable() {
+            @Override
+            public void run() {
+              if (!pending.claimed.compareAndSet(false, true)) {
+                return;
+              }
+              pendingRetries.remove(pending);
+              if (isShutDown.get()) {
+                notifyFailureCallbacks(batch, lastFailure);
+                return;
+              }
+              try {
+                networkExecutor.submit(
+                    new BatchUploadTask(
+                        AnalyticsClient.this,
+                        backo,
+                        batch,
+                        remainingRetries,
+                        maxRetryCycleMillis));
+              } catch (RejectedExecutionException rejected) {
+                notifyFailureCallbacks(batch, lastFailure);
+              }
+            }
+          },
+          delayMillis,
+          TimeUnit.MILLISECONDS);
+      return true;
+    } catch (RejectedExecutionException rejected) {
+      if (pending.claimed.compareAndSet(false, true)) {
+        pendingRetries.remove(pending);
+      }
+      return false;
     }
   }
 
@@ -407,30 +518,27 @@ public class AnalyticsClient {
     }
 
     private void notifyCallbacksWithException(Batch batch, Exception exception) {
-      for (Message message : batch.batch()) {
-        for (Callback callback : client.callbacks) {
-          try {
-            callback.failure(message, exception);
-          } catch (RuntimeException callbackException) {
-            client.log.print(
-                ERROR,
-                callbackException,
-                "Failure callback threw for message %s.",
-                message.messageId());
-          }
-        }
-      }
+      client.notifyFailureCallbacks(batch, exception);
     }
 
     /** Returns {@code true} to indicate a batch should be retried. {@code false} otherwise. */
     boolean upload() {
+      return upload(0L);
+    }
+
+    boolean upload(long remainingMillis) {
       retryAfterMillis = 0;
       lastHttpException = null;
       lastIoException = null;
       client.log.print(VERBOSE, "Uploading batch %s.", batch.sequence());
 
+      ScheduledFuture<?> cancelFuture = null;
       try {
         Call<ResponseBody> call = client.service.upload(client.uploadUrl, batch);
+        if (remainingMillis > 0) {
+          call.timeout().timeout(remainingMillis, TimeUnit.MILLISECONDS);
+          cancelFuture = client.scheduleCallCancellation(call, remainingMillis);
+        }
         Response<ResponseBody> response = call.execute();
 
         if (response.isSuccessful()) {
@@ -481,6 +589,10 @@ public class AnalyticsClient {
         notifyCallbacksWithException(batch, exception);
 
         return false;
+      } finally {
+        if (cancelFuture != null) {
+          cancelFuture.cancel(false);
+        }
       }
     }
 
@@ -491,9 +603,19 @@ public class AnalyticsClient {
               ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxRetryCycleMillis)
               : 0L;
       int attemptsMade = 0;
+      boolean budgetExceeded = false;
       for (int attempt = 0; attempt <= maxRetries; attempt++) {
+        long remainingMillis =
+            deadlineNanos > 0
+                ? TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                : 0L;
+        if (deadlineNanos > 0 && attempt > 0 && remainingMillis <= 0) {
+          budgetExceeded = true;
+          break;
+        }
+
         attemptsMade++;
-        boolean retry = upload();
+        boolean retry = upload(deadlineNanos > 0 ? Math.max(remainingMillis, 1L) : 0L);
         if (!retry) return;
         if (attempt == maxRetries) {
           break;
@@ -501,9 +623,26 @@ public class AnalyticsClient {
 
         long sleepMillis = retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attempt);
         if (deadlineNanos > 0) {
-          long remainingMillis =
-              TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+          remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+          if (retryAfterMillis > 0 && sleepMillis > remainingMillis) {
+            Exception pendingFailure = buildExhaustedException(attemptsMade, false);
+            if (client.scheduleDelayedRetry(
+                batch,
+                backo,
+                maxRetries - attempt - 1,
+                maxRetryCycleMillis,
+                retryAfterMillis,
+                pendingFailure)) {
+              client.log.print(
+                  DEBUG,
+                  "Scheduled delayed Retry-After retry for batch %s in %s ms.",
+                  batch.sequence(),
+                  retryAfterMillis);
+              return;
+            }
+          }
           if (remainingMillis <= 0 || sleepMillis > remainingMillis) {
+            budgetExceeded = true;
             break;
           }
         }
@@ -516,17 +655,21 @@ public class AnalyticsClient {
           client.log.print(
               DEBUG, "Thread interrupted while backing off for batch %s.", batch.sequence());
           Thread.currentThread().interrupt();
-          notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade));
+          notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade, false));
           return;
         }
       }
 
       client.log.print(ERROR, "Could not upload batch %s. Retries exhausted.", batch.sequence());
-      notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade));
+      notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade, budgetExceeded));
     }
 
-    private Exception buildExhaustedException(int attemptsMade) {
-      String summary = attemptsMade + " retries exhausted";
+    private Exception buildExhaustedException(int attemptsMade, boolean budgetExceeded) {
+      String attemptLabel = attemptsMade == 1 ? "1 attempt" : attemptsMade + " attempts";
+      String summary =
+          budgetExceeded
+              ? "Retry cycle budget exceeded after " + attemptLabel
+              : "Upload failed after " + attemptLabel;
       if (lastHttpException != null) {
         return new RudderHttpException(
             lastHttpException.getStatusCode(),
@@ -608,28 +751,82 @@ public class AnalyticsClient {
           return "Bad Request";
         case 401:
           return "Unauthorized";
+        case 402:
+          return "Payment Required";
         case 403:
           return "Forbidden";
         case 404:
           return "Not Found";
+        case 405:
+          return "Method Not Allowed";
+        case 406:
+          return "Not Acceptable";
+        case 407:
+          return "Proxy Authentication Required";
         case 408:
           return "Request Timeout";
+        case 409:
+          return "Conflict";
+        case 410:
+          return "Gone";
+        case 411:
+          return "Length Required";
+        case 412:
+          return "Precondition Failed";
         case 413:
           return "Payload Too Large";
+        case 414:
+          return "URI Too Long";
         case 415:
           return "Unsupported Media Type";
+        case 416:
+          return "Range Not Satisfiable";
+        case 417:
+          return "Expectation Failed";
+        case 418:
+          return "I'm a Teapot";
+        case 421:
+          return "Misdirected Request";
         case 422:
           return "Unprocessable Entity";
+        case 423:
+          return "Locked";
+        case 424:
+          return "Failed Dependency";
+        case 425:
+          return "Too Early";
+        case 426:
+          return "Upgrade Required";
+        case 428:
+          return "Precondition Required";
         case 429:
           return "Too Many Requests";
+        case 431:
+          return "Request Header Fields Too Large";
+        case 451:
+          return "Unavailable For Legal Reasons";
         case 500:
           return "Internal Server Error";
+        case 501:
+          return "Not Implemented";
         case 502:
           return "Bad Gateway";
         case 503:
           return "Service Unavailable";
         case 504:
           return "Gateway Timeout";
+        case 505:
+          return "HTTP Version Not Supported";
+        case 506:
+          return "Variant Also Negotiates";
+        case 507:
+          return "Insufficient Storage";
+        case 508:
+          return "Loop Detected";
+        case 510:
+          return "Not Extended";
+        case 511:
+          return "Network Authentication Required";
         default:
           return "";
       }
