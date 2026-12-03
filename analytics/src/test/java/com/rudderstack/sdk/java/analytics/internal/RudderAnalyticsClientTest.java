@@ -738,33 +738,124 @@ public class RudderAnalyticsClientTest {
   }
 
   @Test
-  public void stopsRetryCycleWhenNextBackoffExceedsBudget() {
+  public void schedulesBackgroundRetryWhenBackoffExceedsCycleBudgetAndTracksCumulativeAttempts()
+      throws Exception {
+    ExecutorService realExecutor = Executors.newSingleThreadExecutor();
+    AnalyticsClient client =
+        new AnalyticsClient(
+            new LinkedBlockingQueue<Message>(),
+            null,
+            rudderService,
+            50,
+            TimeUnit.HOURS.toMillis(1),
+            1,
+            MAX_BATCH_SIZE,
+            log,
+            threadFactory,
+            realExecutor,
+            Collections.singletonList(callback),
+            isShutDown);
+    try {
+      TrackMessage first = TrackMessage.builder("recover").userId("bar").build();
+      Batch firstBatch = batchFor(first);
+      Backo slowBacko =
+          Backo.builder().base(TimeUnit.MILLISECONDS, 120).cap(TimeUnit.SECONDS, 1).build();
+
+      when(rudderService.upload(null, firstBatch))
+          .thenReturn(
+              Calls.response(
+                  Response.error(
+                      503, ResponseBody.create(null, "{\"message\":\"upstream unavailable\"}"))))
+          .thenReturn(Calls.response(Response.success(200, response)));
+
+      long startNanos = System.nanoTime();
+      new BatchUploadTask(client, slowBacko, firstBatch, 1, 40).run();
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+      assertThat(elapsedMillis).isLessThan(100L);
+
+      verify(callback, timeout(2000)).success(first);
+      verify(callback, never()).failure(eq(first), any(Throwable.class));
+
+      TrackMessage second = TrackMessage.builder("exhaust").userId("bar").build();
+      Batch secondBatch = batchFor(second);
+      when(rudderService.upload(null, secondBatch))
+          .thenAnswer(
+              invocation ->
+                  Calls.response(
+                      Response.error(
+                          503, ResponseBody.create(null, "{\"message\":\"still failing\"}"))));
+
+      new BatchUploadTask(client, slowBacko, secondBatch, 1, 40).run();
+
+      ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+      verify(callback, timeout(2000)).failure(eq(second), failure.capture());
+      assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+      RudderHttpException httpError = (RudderHttpException) failure.getValue();
+      assertThat(httpError.getStatusCode()).isEqualTo(503);
+      assertThat(httpError.getReason()).isEqualTo("still failing");
+      assertThat(httpError.getMessage()).contains("Upload failed after 2 attempts");
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  public void preservesShorterCallerConfiguredCallTimeout() {
     AnalyticsClient client = newClient();
-    TrackMessage trackMessage = TrackMessage.builder("foo").userId("bar").build();
-    Batch batch = batchFor(trackMessage);
-    Backo slowBacko = Backo.builder().base(TimeUnit.SECONDS, 5).cap(TimeUnit.SECONDS, 10).build();
+    try {
+      TrackMessage trackMessage = TrackMessage.builder("short-timeout").userId("bar").build();
+      Batch batch = batchFor(trackMessage);
+      final okio.Timeout shortTimeout = new okio.Timeout().timeout(80, TimeUnit.MILLISECONDS);
+      Call<ResponseBody> callWithShortTimeout =
+          new Call<ResponseBody>() {
+            @Override
+            public Response<ResponseBody> execute() {
+              return Response.success(200, response);
+            }
 
-    when(rudderService.upload(null, batch))
-        .thenAnswer(
-            invocation ->
-                Calls.response(
-                    Response.error(
-                        503, ResponseBody.create(null, "{\"message\":\"upstream unavailable\"}"))));
+            @Override
+            public void enqueue(retrofit2.Callback<ResponseBody> cb) {}
 
-    long startNanos = System.nanoTime();
-    BatchUploadTask task = new BatchUploadTask(client, slowBacko, batch, 3, 50);
-    task.run();
-    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            @Override
+            public boolean isExecuted() {
+              return false;
+            }
 
-    assertThat(elapsedMillis).isLessThan(1000L);
-    verify(rudderService, times(1)).upload(null, batch);
-    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
-    verify(callback).failure(eq(trackMessage), failure.capture());
-    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
-    RudderHttpException httpError = (RudderHttpException) failure.getValue();
-    assertThat(httpError.getStatusCode()).isEqualTo(503);
-    assertThat(httpError.getReason()).isEqualTo("upstream unavailable");
-    assertThat(httpError.getMessage()).contains("Retry cycle budget exceeded after 1 attempt");
+            @Override
+            public void cancel() {}
+
+            @Override
+            public boolean isCanceled() {
+              return false;
+            }
+
+            @Override
+            public Call<ResponseBody> clone() {
+              return this;
+            }
+
+            @Override
+            public okhttp3.Request request() {
+              return new okhttp3.Request.Builder()
+                  .url("https://dataplane.example.com/v1/batch")
+                  .build();
+            }
+
+            @Override
+            public okio.Timeout timeout() {
+              return shortTimeout;
+            }
+          };
+
+      when(rudderService.upload(null, batch)).thenReturn(callWithShortTimeout);
+
+      new BatchUploadTask(client, BACKO, batch, 1, 1000).run();
+
+      assertThat(shortTimeout.timeoutNanos()).isEqualTo(TimeUnit.MILLISECONDS.toNanos(80));
+      verify(callback).success(trackMessage);
+    } finally {
+      client.shutdown();
+    }
   }
 
   @Test
@@ -932,7 +1023,7 @@ public class RudderAnalyticsClientTest {
       when(rudderService.upload(null, batch)).thenReturn(stallingCall);
 
       long startNanos = System.nanoTime();
-      new BatchUploadTask(client, BACKO, batch, 2, 100).run();
+      new BatchUploadTask(client, BACKO, batch, 0, 100).run();
       long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
       assertThat(elapsedMillis).isLessThan(1500L);

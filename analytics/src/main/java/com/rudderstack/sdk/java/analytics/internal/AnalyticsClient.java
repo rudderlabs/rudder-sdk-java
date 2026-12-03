@@ -27,6 +27,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -322,6 +323,7 @@ public class AnalyticsClient {
       final Batch batch,
       final Backo backo,
       final int remainingRetries,
+      final int priorAttempts,
       final long maxRetryCycleMillis,
       long delayMillis,
       final Exception lastFailure) {
@@ -350,6 +352,7 @@ public class AnalyticsClient {
                         backo,
                         batch,
                         remainingRetries,
+                        priorAttempts,
                         maxRetryCycleMillis));
               } catch (RejectedExecutionException rejected) {
                 notifyFailureCallbacks(batch, lastFailure);
@@ -362,8 +365,10 @@ public class AnalyticsClient {
     } catch (RejectedExecutionException rejected) {
       if (pending.claimed.compareAndSet(false, true)) {
         pendingRetries.remove(pending);
+        return false;
       }
-      return false;
+      // Shutdown already claimed this pending retry and invoked failure callbacks.
+      return true;
     }
   }
 
@@ -487,21 +492,25 @@ public class AnalyticsClient {
             .jitter(1) //
             .build();
 
+    private static final Map<Integer, String> STATUS_TEXTS = createStatusTexts();
+
     private final AnalyticsClient client;
     private final Backo backo;
     final Batch batch;
     private final int maxRetries;
+    private final int priorAttempts;
     private final long maxRetryCycleMillis;
     private long retryAfterMillis;
     private RudderHttpException lastHttpException;
     private IOException lastIoException;
 
     static BatchUploadTask create(AnalyticsClient client, Batch batch, int maxRetries) {
-      return new BatchUploadTask(client, BACKO, batch, maxRetries, DEFAULT_MAX_RETRY_CYCLE_MILLIS);
+      return new BatchUploadTask(
+          client, BACKO, batch, maxRetries, 0, DEFAULT_MAX_RETRY_CYCLE_MILLIS);
     }
 
     BatchUploadTask(AnalyticsClient client, Backo backo, Batch batch, int maxRetries) {
-      this(client, backo, batch, maxRetries, DEFAULT_MAX_RETRY_CYCLE_MILLIS);
+      this(client, backo, batch, maxRetries, 0, DEFAULT_MAX_RETRY_CYCLE_MILLIS);
     }
 
     BatchUploadTask(
@@ -510,10 +519,21 @@ public class AnalyticsClient {
         Batch batch,
         int maxRetries,
         long maxRetryCycleMillis) {
+      this(client, backo, batch, maxRetries, 0, maxRetryCycleMillis);
+    }
+
+    BatchUploadTask(
+        AnalyticsClient client,
+        Backo backo,
+        Batch batch,
+        int maxRetries,
+        int priorAttempts,
+        long maxRetryCycleMillis) {
       this.client = client;
       this.batch = batch;
       this.backo = backo;
       this.maxRetries = maxRetries;
+      this.priorAttempts = priorAttempts;
       this.maxRetryCycleMillis = maxRetryCycleMillis;
     }
 
@@ -536,12 +556,17 @@ public class AnalyticsClient {
       try {
         Call<ResponseBody> call = client.service.upload(client.uploadUrl, batch);
         if (remainingMillis > 0) {
-          call.timeout().timeout(remainingMillis, TimeUnit.MILLISECONDS);
+          long existingTimeoutNanos = call.timeout().timeoutNanos();
+          long budgetNanos = TimeUnit.MILLISECONDS.toNanos(remainingMillis);
+          if (existingTimeoutNanos <= 0 || budgetNanos < existingTimeoutNanos) {
+            call.timeout().timeout(remainingMillis, TimeUnit.MILLISECONDS);
+          }
           cancelFuture = client.scheduleCallCancellation(call, remainingMillis);
         }
         Response<ResponseBody> response = call.execute();
 
         if (response.isSuccessful()) {
+          closeQuietly(response.body());
           client.log.print(VERBOSE, "Uploaded batch %s.", batch.sequence());
 
           for (Message message : batch.batch()) {
@@ -555,20 +580,17 @@ public class AnalyticsClient {
 
         int status = response.code();
         String statusText = resolveStatusText(status, response.message());
+        String retryAfterHeader = response.headers().get("Retry-After");
         String reason = extractServerReason(readErrorBody(response));
         if (is5xx(status)) {
           lastHttpException = new RudderHttpException(status, statusText, reason);
-          retryAfterMillis =
-              parseRetryAfterMillis(
-                  response.headers().get("Retry-After"), System.currentTimeMillis());
+          retryAfterMillis = parseRetryAfterMillis(retryAfterHeader, System.currentTimeMillis());
           client.log.print(
               DEBUG, "Could not upload batch %s due to server error. Retrying.", batch.sequence());
           return true;
         } else if (status == 429) {
           lastHttpException = new RudderHttpException(status, statusText, reason);
-          retryAfterMillis =
-              parseRetryAfterMillis(
-                  response.headers().get("Retry-After"), System.currentTimeMillis());
+          retryAfterMillis = parseRetryAfterMillis(retryAfterHeader, System.currentTimeMillis());
           client.log.print(
               DEBUG, "Could not upload batch %s due to rate limiting. Retrying.", batch.sequence());
           return true;
@@ -602,7 +624,7 @@ public class AnalyticsClient {
           maxRetryCycleMillis > 0
               ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxRetryCycleMillis)
               : 0L;
-      int attemptsMade = 0;
+      int attemptsMade = priorAttempts;
       boolean budgetExceeded = false;
       for (int attempt = 0; attempt <= maxRetries; attempt++) {
         long remainingMillis =
@@ -621,27 +643,26 @@ public class AnalyticsClient {
           break;
         }
 
-        long sleepMillis = retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attempt);
+        long sleepMillis = retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attemptsMade - 1);
         if (deadlineNanos > 0) {
           remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-          if (retryAfterMillis > 0 && sleepMillis > remainingMillis) {
+          if (remainingMillis <= 0 || sleepMillis > remainingMillis) {
             Exception pendingFailure = buildExhaustedException(attemptsMade, false);
             if (client.scheduleDelayedRetry(
                 batch,
                 backo,
                 maxRetries - attempt - 1,
+                attemptsMade,
                 maxRetryCycleMillis,
-                retryAfterMillis,
+                Math.max(sleepMillis, 1L),
                 pendingFailure)) {
               client.log.print(
                   DEBUG,
-                  "Scheduled delayed Retry-After retry for batch %s in %s ms.",
+                  "Scheduled delayed retry for batch %s in %s ms.",
                   batch.sequence(),
-                  retryAfterMillis);
+                  sleepMillis);
               return;
             }
-          }
-          if (remainingMillis <= 0 || sleepMillis > remainingMillis) {
             budgetExceeded = true;
             break;
           }
@@ -662,6 +683,17 @@ public class AnalyticsClient {
 
       client.log.print(ERROR, "Could not upload batch %s. Retries exhausted.", batch.sequence());
       notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade, budgetExceeded));
+    }
+
+    private static void closeQuietly(ResponseBody body) {
+      if (body == null) {
+        return;
+      }
+      try {
+        body.close();
+      } catch (RuntimeException ignored) {
+        // Ignore close errors after receiving a 2xx response.
+      }
     }
 
     private Exception buildExhaustedException(int attemptsMade, boolean budgetExceeded) {
@@ -746,90 +778,53 @@ public class AnalyticsClient {
           return trimmed;
         }
       }
-      switch (statusCode) {
-        case 400:
-          return "Bad Request";
-        case 401:
-          return "Unauthorized";
-        case 402:
-          return "Payment Required";
-        case 403:
-          return "Forbidden";
-        case 404:
-          return "Not Found";
-        case 405:
-          return "Method Not Allowed";
-        case 406:
-          return "Not Acceptable";
-        case 407:
-          return "Proxy Authentication Required";
-        case 408:
-          return "Request Timeout";
-        case 409:
-          return "Conflict";
-        case 410:
-          return "Gone";
-        case 411:
-          return "Length Required";
-        case 412:
-          return "Precondition Failed";
-        case 413:
-          return "Payload Too Large";
-        case 414:
-          return "URI Too Long";
-        case 415:
-          return "Unsupported Media Type";
-        case 416:
-          return "Range Not Satisfiable";
-        case 417:
-          return "Expectation Failed";
-        case 418:
-          return "I'm a Teapot";
-        case 421:
-          return "Misdirected Request";
-        case 422:
-          return "Unprocessable Entity";
-        case 423:
-          return "Locked";
-        case 424:
-          return "Failed Dependency";
-        case 425:
-          return "Too Early";
-        case 426:
-          return "Upgrade Required";
-        case 428:
-          return "Precondition Required";
-        case 429:
-          return "Too Many Requests";
-        case 431:
-          return "Request Header Fields Too Large";
-        case 451:
-          return "Unavailable For Legal Reasons";
-        case 500:
-          return "Internal Server Error";
-        case 501:
-          return "Not Implemented";
-        case 502:
-          return "Bad Gateway";
-        case 503:
-          return "Service Unavailable";
-        case 504:
-          return "Gateway Timeout";
-        case 505:
-          return "HTTP Version Not Supported";
-        case 506:
-          return "Variant Also Negotiates";
-        case 507:
-          return "Insufficient Storage";
-        case 508:
-          return "Loop Detected";
-        case 510:
-          return "Not Extended";
-        case 511:
-          return "Network Authentication Required";
-        default:
-          return "";
-      }
+      String standard = STATUS_TEXTS.get(statusCode);
+      return standard != null ? standard : "";
+    }
+
+    private static Map<Integer, String> createStatusTexts() {
+      Map<Integer, String> map = new HashMap<>();
+      map.put(400, "Bad Request");
+      map.put(401, "Unauthorized");
+      map.put(402, "Payment Required");
+      map.put(403, "Forbidden");
+      map.put(404, "Not Found");
+      map.put(405, "Method Not Allowed");
+      map.put(406, "Not Acceptable");
+      map.put(407, "Proxy Authentication Required");
+      map.put(408, "Request Timeout");
+      map.put(409, "Conflict");
+      map.put(410, "Gone");
+      map.put(411, "Length Required");
+      map.put(412, "Precondition Failed");
+      map.put(413, "Payload Too Large");
+      map.put(414, "URI Too Long");
+      map.put(415, "Unsupported Media Type");
+      map.put(416, "Range Not Satisfiable");
+      map.put(417, "Expectation Failed");
+      map.put(418, "I'm a Teapot");
+      map.put(421, "Misdirected Request");
+      map.put(422, "Unprocessable Entity");
+      map.put(423, "Locked");
+      map.put(424, "Failed Dependency");
+      map.put(425, "Too Early");
+      map.put(426, "Upgrade Required");
+      map.put(428, "Precondition Required");
+      map.put(429, "Too Many Requests");
+      map.put(431, "Request Header Fields Too Large");
+      map.put(451, "Unavailable For Legal Reasons");
+      map.put(500, "Internal Server Error");
+      map.put(501, "Not Implemented");
+      map.put(502, "Bad Gateway");
+      map.put(503, "Service Unavailable");
+      map.put(504, "Gateway Timeout");
+      map.put(505, "HTTP Version Not Supported");
+      map.put(506, "Variant Also Negotiates");
+      map.put(507, "Insufficient Storage");
+      map.put(508, "Loop Detected");
+      map.put(510, "Not Extended");
+      map.put(511, "Network Authentication Required");
+      return Collections.unmodifiableMap(map);
     }
 
     private static boolean is5xx(int status) {
