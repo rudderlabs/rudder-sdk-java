@@ -5,10 +5,15 @@ import static com.rudderstack.sdk.java.analytics.Log.Level.ERROR;
 import static com.rudderstack.sdk.java.analytics.Log.Level.VERBOSE;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonSyntaxException;
 
 import com.rudderstack.sdk.java.analytics.AnalyticsVersion;
 import com.rudderstack.sdk.java.analytics.Callback;
 import com.rudderstack.sdk.java.analytics.Log;
+import com.rudderstack.sdk.java.analytics.RudderHttpException;
 import com.rudderstack.sdk.java.analytics.http.RudderService;
 import okhttp3.ResponseBody;
 import com.rudderstack.sdk.java.analytics.messages.Batch;
@@ -363,10 +368,11 @@ public class AnalyticsClient {
 
   static class BatchUploadTask implements Runnable {
     private static final long MAX_RETRY_AFTER_MILLIS = TimeUnit.MINUTES.toMillis(5);
+    static final long DEFAULT_MAX_RETRY_CYCLE_MILLIS = TimeUnit.SECONDS.toMillis(45);
     private static final Backo BACKO =
         Backo.builder() //
-            .base(TimeUnit.SECONDS, 15) //
-            .cap(TimeUnit.HOURS, 1) //
+            .base(TimeUnit.SECONDS, 1) //
+            .cap(TimeUnit.SECONDS, 15) //
             .jitter(1) //
             .build();
 
@@ -374,23 +380,44 @@ public class AnalyticsClient {
     private final Backo backo;
     final Batch batch;
     private final int maxRetries;
+    private final long maxRetryCycleMillis;
     private long retryAfterMillis;
+    private RudderHttpException lastHttpException;
+    private IOException lastIoException;
 
     static BatchUploadTask create(AnalyticsClient client, Batch batch, int maxRetries) {
-      return new BatchUploadTask(client, BACKO, batch, maxRetries);
+      return new BatchUploadTask(client, BACKO, batch, maxRetries, DEFAULT_MAX_RETRY_CYCLE_MILLIS);
     }
 
     BatchUploadTask(AnalyticsClient client, Backo backo, Batch batch, int maxRetries) {
+      this(client, backo, batch, maxRetries, DEFAULT_MAX_RETRY_CYCLE_MILLIS);
+    }
+
+    BatchUploadTask(
+        AnalyticsClient client,
+        Backo backo,
+        Batch batch,
+        int maxRetries,
+        long maxRetryCycleMillis) {
       this.client = client;
       this.batch = batch;
       this.backo = backo;
       this.maxRetries = maxRetries;
+      this.maxRetryCycleMillis = maxRetryCycleMillis;
     }
 
     private void notifyCallbacksWithException(Batch batch, Exception exception) {
       for (Message message : batch.batch()) {
         for (Callback callback : client.callbacks) {
-          callback.failure(message, exception);
+          try {
+            callback.failure(message, exception);
+          } catch (RuntimeException callbackException) {
+            client.log.print(
+                ERROR,
+                callbackException,
+                "Failure callback threw for message %s.",
+                message.messageId());
+          }
         }
       }
     }
@@ -398,6 +425,8 @@ public class AnalyticsClient {
     /** Returns {@code true} to indicate a batch should be retried. {@code false} otherwise. */
     boolean upload() {
       retryAfterMillis = 0;
+      lastHttpException = null;
+      lastIoException = null;
       client.log.print(VERBOSE, "Uploading batch %s.", batch.sequence());
 
       try {
@@ -417,7 +446,10 @@ public class AnalyticsClient {
         }
 
         int status = response.code();
+        String statusText = resolveStatusText(status, response.message());
+        String reason = extractServerReason(readErrorBody(response));
         if (is5xx(status)) {
+          lastHttpException = new RudderHttpException(status, statusText, reason);
           retryAfterMillis =
               parseRetryAfterMillis(
                   response.headers().get("Retry-After"), System.currentTimeMillis());
@@ -425,6 +457,7 @@ public class AnalyticsClient {
               DEBUG, "Could not upload batch %s due to server error. Retrying.", batch.sequence());
           return true;
         } else if (status == 429) {
+          lastHttpException = new RudderHttpException(status, statusText, reason);
           retryAfterMillis =
               parseRetryAfterMillis(
                   response.headers().get("Retry-After"), System.currentTimeMillis());
@@ -434,11 +467,11 @@ public class AnalyticsClient {
         }
 
         client.log.print(DEBUG, "Could not upload batch %s. Giving up.", batch.sequence());
-        assert response.errorBody() != null;
-        notifyCallbacksWithException(batch, new IOException(response.errorBody().string()));
+        notifyCallbacksWithException(batch, new RudderHttpException(status, statusText, reason));
 
         return false;
       } catch (IOException error) {
+        lastIoException = error;
         client.log.print(DEBUG, error, "Could not upload batch %s. Retrying.", batch.sequence());
 
         return true;
@@ -453,26 +486,153 @@ public class AnalyticsClient {
 
     @Override
     public void run() {
-      int attempt = 0;
-      for (; attempt <= maxRetries; attempt++) {
+      long deadlineNanos =
+          maxRetryCycleMillis > 0
+              ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxRetryCycleMillis)
+              : 0L;
+      int attemptsMade = 0;
+      for (int attempt = 0; attempt <= maxRetries; attempt++) {
+        attemptsMade++;
         boolean retry = upload();
         if (!retry) return;
+        if (attempt == maxRetries) {
+          break;
+        }
+
+        long sleepMillis = retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attempt);
+        if (deadlineNanos > 0) {
+          long remainingMillis =
+              TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+          if (remainingMillis <= 0 || sleepMillis > remainingMillis) {
+            break;
+          }
+        }
+
         try {
-          if (retryAfterMillis > 0) {
-            Thread.sleep(retryAfterMillis);
-          } else {
-            backo.sleep(attempt);
+          if (sleepMillis > 0) {
+            Thread.sleep(sleepMillis);
           }
         } catch (InterruptedException e) {
           client.log.print(
               DEBUG, "Thread interrupted while backing off for batch %s.", batch.sequence());
+          Thread.currentThread().interrupt();
+          notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade));
           return;
         }
       }
 
       client.log.print(ERROR, "Could not upload batch %s. Retries exhausted.", batch.sequence());
-      notifyCallbacksWithException(
-          batch, new IOException(Integer.toString(attempt) + " retries exhausted"));
+      notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade));
+    }
+
+    private Exception buildExhaustedException(int attemptsMade) {
+      String summary = attemptsMade + " retries exhausted";
+      if (lastHttpException != null) {
+        return new RudderHttpException(
+            lastHttpException.getStatusCode(),
+            lastHttpException.getStatusText(),
+            lastHttpException.getReason(),
+            summary);
+      }
+      if (lastIoException != null) {
+        String detail = lastIoException.getMessage();
+        String message =
+            detail != null && !detail.trim().isEmpty() ? summary + ": " + detail : summary;
+        return new IOException(message, lastIoException);
+      }
+      return new IOException(summary);
+    }
+
+    private static String readErrorBody(Response<ResponseBody> response) {
+      ResponseBody errorBody = response.errorBody();
+      if (errorBody == null) {
+        return "";
+      }
+      try {
+        return errorBody.string();
+      } catch (IOException ignored) {
+        return "";
+      } finally {
+        errorBody.close();
+      }
+    }
+
+    static String extractServerReason(String rawBody) {
+      if (rawBody == null) {
+        return "";
+      }
+      String trimmed = rawBody.trim();
+      if (trimmed.isEmpty()) {
+        return "";
+      }
+      try {
+        JsonElement parsed = JsonParser.parseString(trimmed);
+        if (parsed.isJsonObject()) {
+          JsonObject obj = parsed.getAsJsonObject();
+          for (String key : new String[] {"error", "message", "detail", "reason"}) {
+            if (!obj.has(key) || obj.get(key).isJsonNull()) {
+              continue;
+            }
+            JsonElement value = obj.get(key);
+            if (value.isJsonPrimitive()) {
+              String text = value.getAsString().trim();
+              if (!text.isEmpty()) {
+                return text;
+              }
+            } else if (value.isJsonObject()) {
+              JsonObject nested = value.getAsJsonObject();
+              if (nested.has("message") && nested.get("message").isJsonPrimitive()) {
+                String text = nested.get("message").getAsString().trim();
+                if (!text.isEmpty()) {
+                  return text;
+                }
+              }
+            }
+          }
+        }
+      } catch (JsonSyntaxException ignored) {
+        // Fall back to trimmed plain text body.
+      }
+      return trimmed;
+    }
+
+    static String resolveStatusText(int statusCode, String rawMessage) {
+      if (rawMessage != null) {
+        String trimmed = rawMessage.trim();
+        if (!trimmed.isEmpty() && !"Response.error()".equals(trimmed)) {
+          return trimmed;
+        }
+      }
+      switch (statusCode) {
+        case 400:
+          return "Bad Request";
+        case 401:
+          return "Unauthorized";
+        case 403:
+          return "Forbidden";
+        case 404:
+          return "Not Found";
+        case 408:
+          return "Request Timeout";
+        case 413:
+          return "Payload Too Large";
+        case 415:
+          return "Unsupported Media Type";
+        case 422:
+          return "Unprocessable Entity";
+        case 429:
+          return "Too Many Requests";
+        case 500:
+          return "Internal Server Error";
+        case 502:
+          return "Bad Gateway";
+        case 503:
+          return "Service Unavailable";
+        case 504:
+          return "Gateway Timeout";
+        default:
+          return "";
+      }
     }
 
     private static boolean is5xx(int status) {
