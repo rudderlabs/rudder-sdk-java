@@ -33,17 +33,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -86,7 +87,8 @@ public class AnalyticsClient {
   private final AtomicBoolean isShutDown;
   private final Future<?> looperFuture;
   private final Set<PendingRetry> pendingRetries = ConcurrentHashMap.newKeySet();
-  private final ExecutorService transportExecutor;
+  private final ExecutorService batchExecutor;
+  private final Semaphore transportSlots;
   private final AtomicReference<DeliveryPause> deliveryPause = new AtomicReference<>();
 
   /**
@@ -142,9 +144,26 @@ public class AnalyticsClient {
         maximumQueueSizeInBytes,
         log,
         threadFactory,
+        newBatchExecutor(threadFactory, networkExecutor),
         networkExecutor,
         callbacks,
         new AtomicBoolean(false));
+  }
+
+  // Keep the HTTP executor available while queued batches drain, including after shutdown returns.
+  private static ExecutorService newBatchExecutor(
+      ThreadFactory threads, final ExecutorService network) {
+    int workers =
+        network instanceof ThreadPoolExecutor
+            ? Math.max(1, ((ThreadPoolExecutor) network).getCorePoolSize())
+            : 1;
+    return new ThreadPoolExecutor(
+        workers, workers, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<Runnable>(), threads) {
+      @Override
+      protected void terminated() {
+        network.shutdown();
+      }
+    };
   }
 
   AnalyticsClient(
@@ -157,6 +176,7 @@ public class AnalyticsClient {
       int maximumQueueSizeInBytes,
       Log log,
       ThreadFactory threadFactory,
+      ExecutorService batchExecutor,
       ExecutorService networkExecutor,
       List<Callback> callbacks,
       AtomicBoolean isShutDown) {
@@ -173,7 +193,18 @@ public class AnalyticsClient {
     this.isShutDown = isShutDown;
 
     this.currentQueueSizeInBytes = 0;
-    this.transportExecutor = Executors.newCachedThreadPool(daemonThreadFactory(threadFactory));
+    this.batchExecutor = batchExecutor;
+    // Do not keep submitting to an executor whose threads are stuck in canceled calls.
+    // An unbounded pool uses its core size, with a minimum of two slots.
+    int slots = 1;
+    if (networkExecutor instanceof ThreadPoolExecutor) {
+      ThreadPoolExecutor pool = (ThreadPoolExecutor) networkExecutor;
+      slots =
+          pool.getMaximumPoolSize() == Integer.MAX_VALUE
+              ? Math.max(2, pool.getCorePoolSize())
+              : pool.getMaximumPoolSize();
+    }
+    this.transportSlots = new Semaphore(slots);
 
     looperFuture = isShutDown.get() ? null : looperExecutor.submit(new Looper());
 
@@ -294,18 +325,15 @@ public class AnalyticsClient {
 
       waitForLooperCompletion();
       shutdownAndWait(looperExecutor, "looper");
-      shutdownAndWait(networkExecutor, "network");
-      // Calls that are still running finish on their own daemon threads. Their late results are
-      // discarded because the upload task already reported the outcome.
-      transportExecutor.shutdown();
+      shutdownAndWait(batchExecutor, "batch");
 
       log.print(
           VERBOSE, "Analytics client shut down in %s ms", (System.currentTimeMillis() - start));
     }
   }
 
-  private static final ThreadLocal<CapturedHttpError> CAPTURED_HTTP_ERROR = new ThreadLocal<>();
-  private static final ThreadLocal<Boolean> CAPTURE_ACTIVE = new ThreadLocal<>();
+  private static final ThreadLocal<AtomicReference<CapturedHttpError>> ACTIVE_CAPTURE =
+      new ThreadLocal<>();
 
   /** Internal capture of non-2xx HTTP metadata before error body buffering can time out. */
   public static final class CapturedHttpError {
@@ -325,45 +353,18 @@ public class AnalyticsClient {
 
   public static void recordCapturedHttpError(
       int statusCode, String statusMessage, String retryAfterHeader, String errorBody) {
-    if (Boolean.TRUE.equals(CAPTURE_ACTIVE.get())) {
-      CAPTURED_HTTP_ERROR.set(
-          new CapturedHttpError(statusCode, statusMessage, retryAfterHeader, errorBody));
+    AtomicReference<CapturedHttpError> capture = ACTIVE_CAPTURE.get();
+    if (capture != null) {
+      capture.set(new CapturedHttpError(statusCode, statusMessage, retryAfterHeader, errorBody));
     }
   }
 
-  private static void beginHttpErrorCapture() {
-    CAPTURED_HTTP_ERROR.remove();
-    CAPTURE_ACTIVE.set(Boolean.TRUE);
-  }
-
-  private static CapturedHttpError consumeCapturedHttpError() {
-    CapturedHttpError captured = CAPTURED_HTTP_ERROR.get();
-    CAPTURED_HTTP_ERROR.remove();
-    return captured;
-  }
-
-  private static void endHttpErrorCapture() {
-    CAPTURED_HTTP_ERROR.remove();
-    CAPTURE_ACTIVE.remove();
-  }
-
-  /**
-   * Clears metadata captured by an earlier exchange of the same call, so that only the exchange
-   * that failed can supply the HTTP status.
-   */
+  /** Clear metadata from the previous exchange before a redirect or authentication follow-up. */
   public static void clearCapturedHttpError() {
-    CAPTURED_HTTP_ERROR.remove();
-  }
-
-  private static ThreadFactory daemonThreadFactory(final ThreadFactory delegate) {
-    return new ThreadFactory() {
-      @Override
-      public Thread newThread(Runnable runnable) {
-        Thread thread = delegate.newThread(runnable);
-        thread.setDaemon(true);
-        return thread;
-      }
-    };
+    AtomicReference<CapturedHttpError> capture = ACTIVE_CAPTURE.get();
+    if (capture != null) {
+      capture.set(null);
+    }
   }
 
   /** The result of one HTTP call: a response, or a transport failure with captured metadata. */
@@ -407,14 +408,15 @@ public class AnalyticsClient {
     }
   }
 
-  static TransportResult executeCall(Call<ResponseBody> call) {
-    beginHttpErrorCapture();
+  static TransportResult executeCall(
+      Call<ResponseBody> call, AtomicReference<CapturedHttpError> capture) {
+    ACTIVE_CAPTURE.set(capture);
     try {
       return TransportResult.of(call.execute());
     } catch (IOException error) {
-      return TransportResult.failed(error, consumeCapturedHttpError());
+      return TransportResult.failed(error, capture.get());
     } finally {
-      endHttpErrorCapture();
+      ACTIVE_CAPTURE.remove();
     }
   }
 
@@ -427,23 +429,36 @@ public class AnalyticsClient {
   TransportResult executeWithDeadline(final Call<ResponseBody> call, long budgetMillis)
       throws Exception {
     final AtomicBoolean claimed = new AtomicBoolean(false);
+    final AtomicReference<CapturedHttpError> capture = new AtomicReference<>();
+    if (!transportSlots.tryAcquire()) {
+      return TransportResult.failed(
+          new IOException("HTTP executor is busy with earlier uploads"), null);
+    }
     Future<TransportResult> future;
     try {
       future =
-          transportExecutor.submit(
-              new Callable<TransportResult>() {
-                @Override
-                public TransportResult call() {
-                  TransportResult result = executeCall(call);
-                  if (claimed.compareAndSet(false, true)) {
-                    return result;
+          networkExecutor.submit(
+              () -> {
+                try {
+                  if (!claimed.get()) {
+                    TransportResult result = executeCall(call, capture);
+                    if (claimed.compareAndSet(false, true)) {
+                      return result;
+                    }
+                    result.discard();
                   }
-                  result.discard();
                   return null;
+                } finally {
+                  transportSlots.release();
                 }
               });
-    } catch (RejectedExecutionException rejected) {
-      return executeCall(call);
+    } catch (RuntimeException rejected) {
+      transportSlots.release();
+      if (!(rejected instanceof RejectedExecutionException)) {
+        throw rejected;
+      }
+      return TransportResult.failed(
+          new IOException("HTTP executor rejected the upload", rejected), null);
     }
 
     boolean interrupted = false;
@@ -462,7 +477,7 @@ public class AnalyticsClient {
                 interrupted
                     ? "Upload interrupted"
                     : "Upload did not complete before the retry cycle deadline"),
-            null);
+            capture.get());
       }
       // The call finished first. Its result is ready.
       while (true) {
@@ -516,7 +531,7 @@ public class AnalyticsClient {
     if (remainingNanos <= 0) {
       return 0L;
     }
-    return (remainingNanos + TimeUnit.MILLISECONDS.toNanos(1) - 1) / TimeUnit.MILLISECONDS.toNanos(1);
+    return 1 + TimeUnit.NANOSECONDS.toMillis(remainingNanos - 1);
   }
 
   RudderHttpException deliveryPauseCause() {
@@ -612,7 +627,7 @@ public class AnalyticsClient {
                 return;
               }
               try {
-                networkExecutor.submit(
+                batchExecutor.submit(
                     new BatchUploadTask(
                         AnalyticsClient.this,
                         backo,
@@ -727,7 +742,7 @@ public class AnalyticsClient {
                 "Batching %s message(s) into batch %s.",
                 batch.batch().size(),
                 batch.sequence());
-            networkExecutor.submit(
+            batchExecutor.submit(
                 BatchUploadTask.create(AnalyticsClient.this, batch, maximumRetries));
 
             currentBatchSize.set(0);
@@ -845,7 +860,7 @@ public class AnalyticsClient {
           cancelFuture = client.scheduleCallCancellation(call, remainingMillis);
           result = client.executeWithDeadline(call, remainingMillis);
         } else {
-          result = executeCall(call);
+          result = executeCall(call, new AtomicReference<CapturedHttpError>());
         }
 
         if (result.response != null) {
@@ -926,8 +941,8 @@ public class AnalyticsClient {
         // A 429 for any batch of this client pauses delivery. Wait out the pause before this
         // attempt, so that no batch bypasses the server's Retry-After.
         boolean waitedForPause = false;
-        long pauseMillis = client.remainingPauseMillis();
-        if (pauseMillis > 0) {
+        long pauseMillis;
+        while ((pauseMillis = client.remainingPauseMillis()) > 0) {
           if (deadlineNanos > 0 && pauseMillis >= remainingMillis(deadlineNanos)) {
             Exception pendingFailure = currentFailure(attemptsMade);
             if (client.scheduleDelayedRetry(
