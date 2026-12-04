@@ -511,6 +511,9 @@ public class RudderAnalytics {
 
     @Override
     public Response intercept(Chain chain) throws IOException {
+      // An application interceptor can send several exchanges for one call. Clear the metadata of
+      // an earlier exchange, so that a later transport failure is not reported as its HTTP status.
+      AnalyticsClient.clearCapturedHttpError();
       Response response = chain.proceed(chain.request());
       ResponseBody rawBody = response.body();
       if (response.isSuccessful() || rawBody == null) {

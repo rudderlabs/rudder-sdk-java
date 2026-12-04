@@ -18,6 +18,7 @@ import com.rudderstack.sdk.java.analytics.messages.Batch;
 import com.rudderstack.sdk.java.analytics.messages.Message;
 import com.segment.backo.Backo;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.ZonedDateTime;
@@ -32,8 +33,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -42,8 +45,10 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.HttpUrl;
 import okhttp3.ResponseBody;
 import retrofit2.Call;
@@ -81,6 +86,28 @@ public class AnalyticsClient {
   private final AtomicBoolean isShutDown;
   private final Future<?> looperFuture;
   private final Set<PendingRetry> pendingRetries = ConcurrentHashMap.newKeySet();
+  private final ExecutorService transportExecutor;
+  private final AtomicReference<DeliveryPause> deliveryPause = new AtomicReference<>();
+
+  /**
+   * Extra time an upload task waits after its deadline for the canceled call to report its own
+   * result. OkHttp cancels the call at the deadline, so this wait normally ends at once.
+   */
+  static final long TRANSPORT_CANCEL_GRACE_MILLIS = 1000L;
+
+  /**
+   * A {@code Retry-After} pause. One client sends to one data plane URL with one write key, so the
+   * pause applies to every batch of this client.
+   */
+  private static final class DeliveryPause {
+    final long untilNanos;
+    final RudderHttpException cause;
+
+    DeliveryPause(long untilNanos, RudderHttpException cause) {
+      this.untilNanos = untilNanos;
+      this.cause = cause;
+    }
+  }
 
   private static final class PendingRetry {
     final Batch batch;
@@ -146,6 +173,7 @@ public class AnalyticsClient {
     this.isShutDown = isShutDown;
 
     this.currentQueueSizeInBytes = 0;
+    this.transportExecutor = Executors.newCachedThreadPool(daemonThreadFactory(threadFactory));
 
     looperFuture = isShutDown.get() ? null : looperExecutor.submit(new Looper());
 
@@ -267,6 +295,9 @@ public class AnalyticsClient {
       waitForLooperCompletion();
       shutdownAndWait(looperExecutor, "looper");
       shutdownAndWait(networkExecutor, "network");
+      // Calls that are still running finish on their own daemon threads. Their late results are
+      // discarded because the upload task already reported the outcome.
+      transportExecutor.shutdown();
 
       log.print(
           VERBOSE, "Analytics client shut down in %s ms", (System.currentTimeMillis() - start));
@@ -314,6 +345,183 @@ public class AnalyticsClient {
   private static void endHttpErrorCapture() {
     CAPTURED_HTTP_ERROR.remove();
     CAPTURE_ACTIVE.remove();
+  }
+
+  /**
+   * Clears metadata captured by an earlier exchange of the same call, so that only the exchange
+   * that failed can supply the HTTP status.
+   */
+  public static void clearCapturedHttpError() {
+    CAPTURED_HTTP_ERROR.remove();
+  }
+
+  private static ThreadFactory daemonThreadFactory(final ThreadFactory delegate) {
+    return new ThreadFactory() {
+      @Override
+      public Thread newThread(Runnable runnable) {
+        Thread thread = delegate.newThread(runnable);
+        thread.setDaemon(true);
+        return thread;
+      }
+    };
+  }
+
+  /** The result of one HTTP call: a response, or a transport failure with captured metadata. */
+  static final class TransportResult {
+    final Response<ResponseBody> response;
+    final IOException failure;
+    final CapturedHttpError captured;
+
+    private TransportResult(
+        Response<ResponseBody> response, IOException failure, CapturedHttpError captured) {
+      this.response = response;
+      this.failure = failure;
+      this.captured = captured;
+    }
+
+    static TransportResult of(Response<ResponseBody> response) {
+      return new TransportResult(response, null, null);
+    }
+
+    static TransportResult failed(IOException failure, CapturedHttpError captured) {
+      return new TransportResult(null, failure, captured);
+    }
+
+    void discard() {
+      if (response == null) {
+        return;
+      }
+      closeQuietly(response.body());
+      closeQuietly(response.errorBody());
+    }
+
+    private static void closeQuietly(ResponseBody body) {
+      if (body == null) {
+        return;
+      }
+      try {
+        body.close();
+      } catch (RuntimeException ignored) {
+        // The result is discarded.
+      }
+    }
+  }
+
+  static TransportResult executeCall(Call<ResponseBody> call) {
+    beginHttpErrorCapture();
+    try {
+      return TransportResult.of(call.execute());
+    } catch (IOException error) {
+      return TransportResult.failed(error, consumeCapturedHttpError());
+    } finally {
+      endHttpErrorCapture();
+    }
+  }
+
+  /**
+   * Runs {@code call} on a transport thread and waits at most {@code budgetMillis} plus a short
+   * grace period. OkHttp cannot cancel some blocking steps, such as a DNS lookup. In that case the
+   * upload task stops waiting, takes ownership of the outcome, and reports a timeout. The late
+   * result of the call is then discarded, so only one task reports the outcome.
+   */
+  TransportResult executeWithDeadline(final Call<ResponseBody> call, long budgetMillis)
+      throws Exception {
+    final AtomicBoolean claimed = new AtomicBoolean(false);
+    Future<TransportResult> future;
+    try {
+      future =
+          transportExecutor.submit(
+              new Callable<TransportResult>() {
+                @Override
+                public TransportResult call() {
+                  TransportResult result = executeCall(call);
+                  if (claimed.compareAndSet(false, true)) {
+                    return result;
+                  }
+                  result.discard();
+                  return null;
+                }
+              });
+    } catch (RejectedExecutionException rejected) {
+      return executeCall(call);
+    }
+
+    boolean interrupted = false;
+    try {
+      try {
+        return future.get(budgetMillis + TRANSPORT_CANCEL_GRACE_MILLIS, TimeUnit.MILLISECONDS);
+      } catch (TimeoutException timedOut) {
+        // Fall through and take ownership of the outcome.
+      } catch (InterruptedException interruptedWait) {
+        interrupted = true;
+      }
+      call.cancel();
+      if (claimed.compareAndSet(false, true)) {
+        return TransportResult.failed(
+            new InterruptedIOException(
+                interrupted
+                    ? "Upload interrupted"
+                    : "Upload did not complete before the retry cycle deadline"),
+            null);
+      }
+      // The call finished first. Its result is ready.
+      while (true) {
+        try {
+          return future.get();
+        } catch (InterruptedException interruptedWait) {
+          interrupted = true;
+        }
+      }
+    } catch (ExecutionException failed) {
+      Throwable cause = failed.getCause();
+      if (cause instanceof Exception) {
+        throw (Exception) cause;
+      }
+      if (cause instanceof Error) {
+        throw (Error) cause;
+      }
+      throw failed;
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  /** Pauses delivery of every batch of this client after a {@code 429}. */
+  void pauseDelivery(long delayMillis, RudderHttpException cause) {
+    if (delayMillis <= 0) {
+      return;
+    }
+    DeliveryPause next =
+        new DeliveryPause(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMillis), cause);
+    while (true) {
+      DeliveryPause current = deliveryPause.get();
+      if (current != null && current.untilNanos - next.untilNanos >= 0) {
+        return;
+      }
+      if (deliveryPause.compareAndSet(current, next)) {
+        return;
+      }
+    }
+  }
+
+  /** Returns the remaining pause in milliseconds, or {@code 0} when delivery is not paused. */
+  long remainingPauseMillis() {
+    DeliveryPause current = deliveryPause.get();
+    if (current == null) {
+      return 0L;
+    }
+    long remainingNanos = current.untilNanos - System.nanoTime();
+    if (remainingNanos <= 0) {
+      return 0L;
+    }
+    return (remainingNanos + TimeUnit.MILLISECONDS.toNanos(1) - 1) / TimeUnit.MILLISECONDS.toNanos(1);
+  }
+
+  RudderHttpException deliveryPauseCause() {
+    DeliveryPause current = deliveryPause.get();
+    return current != null ? current.cause : null;
   }
 
   private void notifySuccessCallbacks(Batch batch) {
@@ -411,7 +619,8 @@ public class AnalyticsClient {
                         batch,
                         remainingRetries,
                         priorAttempts,
-                        maxRetryCycleMillis));
+                        maxRetryCycleMillis,
+                        lastFailure));
               } catch (RejectedExecutionException rejected) {
                 notifyFailureCallbacks(batch, lastFailure);
               }
@@ -558,6 +767,7 @@ public class AnalyticsClient {
     private final int maxRetries;
     private final int priorAttempts;
     private final long maxRetryCycleMillis;
+    private final Exception priorFailure;
     private long retryAfterMillis;
     private RudderHttpException lastHttpException;
     private IOException lastIoException;
@@ -587,12 +797,24 @@ public class AnalyticsClient {
         int maxRetries,
         int priorAttempts,
         long maxRetryCycleMillis) {
+      this(client, backo, batch, maxRetries, priorAttempts, maxRetryCycleMillis, null);
+    }
+
+    BatchUploadTask(
+        AnalyticsClient client,
+        Backo backo,
+        Batch batch,
+        int maxRetries,
+        int priorAttempts,
+        long maxRetryCycleMillis,
+        Exception priorFailure) {
       this.client = client;
       this.batch = batch;
       this.backo = backo;
       this.maxRetries = maxRetries;
       this.priorAttempts = priorAttempts;
       this.maxRetryCycleMillis = maxRetryCycleMillis;
+      this.priorFailure = priorFailure;
     }
 
     private void notifyCallbacksWithException(Batch batch, Exception exception) {
@@ -611,9 +833,9 @@ public class AnalyticsClient {
       client.log.print(VERBOSE, "Uploading batch %s.", batch.sequence());
 
       ScheduledFuture<?> cancelFuture = null;
-      beginHttpErrorCapture();
       try {
         Call<ResponseBody> call = client.service.upload(client.uploadUrl, batch);
+        TransportResult result;
         if (remainingMillis > 0) {
           long existingTimeoutNanos = call.timeout().timeoutNanos();
           long budgetNanos = TimeUnit.MILLISECONDS.toNanos(remainingMillis);
@@ -621,23 +843,28 @@ public class AnalyticsClient {
             call.timeout().timeout(remainingMillis, TimeUnit.MILLISECONDS);
           }
           cancelFuture = client.scheduleCallCancellation(call, remainingMillis);
-        }
-        Response<ResponseBody> response = call.execute();
-
-        if (response.isSuccessful()) {
-          closeQuietly(response.body());
-          client.log.print(VERBOSE, "Uploaded batch %s.", batch.sequence());
-          client.notifySuccessCallbacks(batch);
-          return false;
+          result = client.executeWithDeadline(call, remainingMillis);
+        } else {
+          result = executeCall(call);
         }
 
-        return handleNonSuccessfulResponse(
-            response.code(),
-            response.message(),
-            response.headers().get("Retry-After"),
-            readErrorBody(response));
-      } catch (IOException error) {
-        CapturedHttpError captured = consumeCapturedHttpError();
+        if (result.response != null) {
+          Response<ResponseBody> response = result.response;
+          if (response.isSuccessful()) {
+            closeQuietly(response.body());
+            client.log.print(VERBOSE, "Uploaded batch %s.", batch.sequence());
+            client.notifySuccessCallbacks(batch);
+            return false;
+          }
+
+          return handleNonSuccessfulResponse(
+              response.code(),
+              response.message(),
+              response.headers().get("Retry-After"),
+              readErrorBody(response));
+        }
+
+        CapturedHttpError captured = result.captured;
         if (captured != null) {
           return handleNonSuccessfulResponse(
               captured.statusCode,
@@ -645,8 +872,9 @@ public class AnalyticsClient {
               captured.retryAfterHeader,
               captured.errorBody);
         }
-        lastIoException = error;
-        client.log.print(DEBUG, error, "Could not upload batch %s. Retrying.", batch.sequence());
+        lastIoException = result.failure;
+        client.log.print(
+            DEBUG, result.failure, "Could not upload batch %s. Retrying.", batch.sequence());
 
         return true;
       } catch (Exception exception) {
@@ -656,7 +884,6 @@ public class AnalyticsClient {
 
         return false;
       } finally {
-        endHttpErrorCapture();
         if (cancelFuture != null) {
           cancelFuture.cancel(false);
         }
@@ -696,12 +923,40 @@ public class AnalyticsClient {
       int attemptsMade = priorAttempts;
       boolean budgetExceeded = false;
       for (int attempt = 0; attempt <= maxRetries; attempt++) {
-        long remainingMillis =
-            deadlineNanos > 0
-                ? TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
-                : 0L;
-        if (deadlineNanos > 0 && attempt > 0 && remainingMillis <= 0) {
-          Exception pendingFailure = buildExhaustedException(attemptsMade, false);
+        // A 429 for any batch of this client pauses delivery. Wait out the pause before this
+        // attempt, so that no batch bypasses the server's Retry-After.
+        boolean waitedForPause = false;
+        long pauseMillis = client.remainingPauseMillis();
+        if (pauseMillis > 0) {
+          if (deadlineNanos > 0 && pauseMillis >= remainingMillis(deadlineNanos)) {
+            Exception pendingFailure = currentFailure(attemptsMade);
+            if (client.scheduleDelayedRetry(
+                batch,
+                backo,
+                maxRetries - attempt,
+                attemptsMade,
+                maxRetryCycleMillis,
+                pauseMillis,
+                pendingFailure)) {
+              client.log.print(
+                  DEBUG,
+                  "Delivery is paused by Retry-After. Scheduled batch %s in %s ms.",
+                  batch.sequence(),
+                  pauseMillis);
+              return;
+            }
+            notifyCallbacksWithException(batch, pendingFailure);
+            return;
+          }
+          if (!sleepOrReportFailure(pauseMillis, attemptsMade)) {
+            return;
+          }
+          waitedForPause = true;
+        }
+
+        long remainingMillis = remainingMillis(deadlineNanos);
+        if (deadlineNanos > 0 && (attempt > 0 || waitedForPause) && remainingMillis <= 0) {
+          Exception pendingFailure = currentFailure(attemptsMade);
           if (client.scheduleDelayedRetry(
               batch,
               backo,
@@ -723,16 +978,20 @@ public class AnalyticsClient {
         attemptsMade++;
         boolean retry = upload(deadlineNanos > 0 ? Math.max(remainingMillis, 1L) : 0L);
         if (!retry) return;
+
+        long sleepMillis =
+            retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attemptsMade - 1);
+        if (lastHttpException != null && lastHttpException.getStatusCode() == 429) {
+          client.pauseDelivery(sleepMillis, lastHttpException);
+        }
         if (attempt == maxRetries) {
           break;
         }
 
-        long sleepMillis =
-            retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attemptsMade - 1);
         if (deadlineNanos > 0) {
-          remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+          remainingMillis = remainingMillis(deadlineNanos);
           if (remainingMillis <= 0 || sleepMillis > remainingMillis) {
-            Exception pendingFailure = buildExhaustedException(attemptsMade, false);
+            Exception pendingFailure = currentFailure(attemptsMade);
             if (client.scheduleDelayedRetry(
                 batch,
                 backo,
@@ -753,21 +1012,60 @@ public class AnalyticsClient {
           }
         }
 
-        try {
-          if (sleepMillis > 0) {
-            Thread.sleep(sleepMillis);
-          }
-        } catch (InterruptedException e) {
-          client.log.print(
-              DEBUG, "Thread interrupted while backing off for batch %s.", batch.sequence());
-          Thread.currentThread().interrupt();
-          notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade, false));
+        if (sleepMillis > 0 && !sleepOrReportFailure(sleepMillis, attemptsMade)) {
           return;
         }
       }
 
       client.log.print(ERROR, "Could not upload batch %s. Retries exhausted.", batch.sequence());
       notifyCallbacksWithException(batch, buildExhaustedException(attemptsMade, budgetExceeded));
+    }
+
+    private static long remainingMillis(long deadlineNanos) {
+      return deadlineNanos > 0
+          ? TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+          : 0L;
+    }
+
+    /** Waits between attempts. Tests override this method to simulate a late wake. */
+    void sleep(long millis) throws InterruptedException {
+      Thread.sleep(millis);
+    }
+
+    private boolean sleepOrReportFailure(long millis, int attemptsMade) {
+      try {
+        sleep(millis);
+        return true;
+      } catch (InterruptedException e) {
+        client.log.print(
+            DEBUG, "Thread interrupted while backing off for batch %s.", batch.sequence());
+        Thread.currentThread().interrupt();
+        notifyCallbacksWithException(batch, currentFailure(attemptsMade));
+        return false;
+      }
+    }
+
+    /**
+     * The failure to report if this batch stops now: this task's last failure, the failure from an
+     * earlier cycle, or the {@code 429} that paused delivery before any attempt.
+     */
+    private Exception currentFailure(int attemptsMade) {
+      if (lastHttpException != null || lastIoException != null) {
+        return buildExhaustedException(attemptsMade, false);
+      }
+      if (priorFailure != null) {
+        return priorFailure;
+      }
+      RudderHttpException pauseCause = client.deliveryPauseCause();
+      if (pauseCause != null) {
+        String attemptLabel = attemptsMade == 1 ? "1 attempt" : attemptsMade + " attempts";
+        return new RudderHttpException(
+            pauseCause.getStatusCode(),
+            pauseCause.getStatusText(),
+            pauseCause.getReason(),
+            "Delivery paused by rate limiting after " + attemptLabel);
+      }
+      return buildExhaustedException(attemptsMade, false);
     }
 
     private static void closeQuietly(ResponseBody body) {

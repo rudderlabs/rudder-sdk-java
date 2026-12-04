@@ -260,4 +260,121 @@ public class RudderAnalyticsTest {
       serverExecutor.shutdownNow();
     }
   }
+
+  @Test
+  public void transportFailureAfterEarlier401ExchangeIsRetried() throws Exception {
+    AtomicInteger connections = new AtomicInteger();
+    ServerSocket serverSocket = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+    ExecutorService serverExecutor = Executors.newCachedThreadPool();
+    serverExecutor.submit(
+        () -> {
+          while (!serverSocket.isClosed()) {
+            try {
+              Socket socket = serverSocket.accept();
+              int connection = connections.incrementAndGet();
+              serverExecutor.submit(
+                  () -> {
+                    try (Socket clientSocket = socket) {
+                      readRequest(clientSocket);
+                      if (connection == 2) {
+                        // Close the connection before sending response headers.
+                        return;
+                      }
+                      String response =
+                          connection == 1
+                              ? "HTTP/1.1 401 Unauthorized\r\n"
+                                  + "Content-Type: application/json\r\n"
+                                  + "Content-Length: 29\r\n"
+                                  + "Connection: close\r\n\r\n"
+                                  + "{\"error\":\"invalid write key\"}"
+                              : "HTTP/1.1 200 OK\r\n"
+                                  + "Content-Length: 2\r\n"
+                                  + "Connection: close\r\n\r\n"
+                                  + "OK";
+                      OutputStream out = clientSocket.getOutputStream();
+                      out.write(response.getBytes(StandardCharsets.UTF_8));
+                      out.flush();
+                    } catch (Exception ignored) {
+                      // Socket closed by the client or the test.
+                    }
+                  });
+            } catch (IOException ignored) {
+              break;
+            }
+          }
+        });
+
+    // A custom interceptor that answers a 401 with one follow-up request.
+    OkHttpClient followUpClient =
+        new OkHttpClient.Builder()
+            .retryOnConnectionFailure(false)
+            .addInterceptor(
+                chain -> {
+                  okhttp3.Response first = chain.proceed(chain.request());
+                  if (first.code() != 401) {
+                    return first;
+                  }
+                  first.close();
+                  return chain.proceed(chain.request());
+                })
+            .build();
+
+    CountDownLatch callbackLatch = new CountDownLatch(1);
+    AtomicReference<Throwable> failureRef = new AtomicReference<>();
+    AtomicInteger successes = new AtomicInteger();
+    RudderAnalytics realAnalytics =
+        RudderAnalytics.builder("write-key")
+            .setDataPlaneUrl("http://127.0.0.1:" + serverSocket.getLocalPort())
+            .client(followUpClient)
+            .retries(1)
+            .flushQueueSize(1)
+            .callback(
+                new Callback() {
+                  @Override
+                  public void success(Message message) {
+                    successes.incrementAndGet();
+                    callbackLatch.countDown();
+                  }
+
+                  @Override
+                  public void failure(Message message, Throwable throwable) {
+                    failureRef.set(throwable);
+                    callbackLatch.countDown();
+                  }
+                })
+            .build();
+    try {
+      realAnalytics.enqueue(TrackMessage.builder("Follow-up").userId("user-1"));
+      assertThat(callbackLatch.await(10, TimeUnit.SECONDS)).isTrue();
+      // The follow-up exchange failed without an HTTP status, so the SDK retried the batch.
+      assertThat(failureRef.get()).isNull();
+      assertThat(successes.get()).isEqualTo(1);
+      assertThat(connections.get()).isEqualTo(3);
+    } finally {
+      realAnalytics.shutdown();
+      serverSocket.close();
+      serverExecutor.shutdownNow();
+    }
+  }
+
+  private static void readRequest(Socket socket) throws IOException {
+    BufferedReader reader =
+        new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+    int contentLength = 0;
+    String line;
+    while ((line = reader.readLine()) != null && !line.isEmpty()) {
+      if (line.toLowerCase().startsWith("content-length:")) {
+        contentLength = Integer.parseInt(line.substring(15).trim());
+      }
+    }
+    char[] body = new char[contentLength];
+    int totalRead = 0;
+    while (totalRead < contentLength) {
+      int n = reader.read(body, totalRead, contentLength - totalRead);
+      if (n == -1) {
+        break;
+      }
+      totalRead += n;
+    }
+  }
 }
