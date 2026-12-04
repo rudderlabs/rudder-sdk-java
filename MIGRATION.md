@@ -8,7 +8,8 @@ In v4:
 
 - The default `https://hosted.rudderlabs.com` endpoint is removed.
 - Calling `RudderAnalytics.builder(writeKey).build()` without configuring `setDataPlaneUrl(String)` (or `setUploadURL(String)`) throws `IllegalStateException`.
-- Passing `null` or blank input to `setDataPlaneUrl(String)`, `endpoint(String)`, or `setUploadURL(String)` throws `NullPointerException`. Passing an unsupported scheme (such as `ftp://tenant.test`) or a URL rejected by `HttpUrl.parse` throws `IllegalArgumentException` at setup time instead of falling back to a default URL.
+- For `setDataPlaneUrl(String)` and its deprecated alias `endpoint(String)`, pass an absolute HTTP or HTTPS base URL. A path prefix is allowed. Blank values, query strings, and fragments throw `IllegalArgumentException`. A null value throws `NullPointerException`.
+- `setUploadURL(String)` accepts a complete HTTP or HTTPS upload URL. Null and blank values throw `NullPointerException`. A malformed URL or unsupported scheme throws `IllegalArgumentException`.
 
 ### Before (v3)
 
@@ -38,18 +39,30 @@ RudderAnalytics analytics = RudderAnalytics
 
 ## Failed send reporting and retry behavior
 
-- Failed HTTP uploads now pass a `RudderHttpException` (a subclass of `IOException`) to `Callback.failure(Message, Throwable)`.
-- `RudderHttpException` exposes `getStatusCode()`, `getStatusText()`, and `getReason()` (extracted from the server response body when available), both for non-retryable responses (such as `401 Unauthorized`) and when retries are exhausted on `429` or `5xx` responses.
-- Exhausted transport retries pass an `IOException` whose cause is the underlying transport `IOException`.
-- Default retry backoff is `1s` base and `15s` cap. Each upload retry cycle has a 45-second budget. The budget covers retry waits and in-flight HTTP calls. The SDK does not lengthen a shorter OkHttp call timeout that you configure.
-- The upload worker waits for an in-flight call for at most the remaining budget plus 1 second. Some steps cannot be canceled, such as a blocked DNS lookup. In that case the SDK stops waiting, records a timeout for that attempt, and discards the late result. The blocked call occupies an HTTP thread until it returns. The default HTTP executor allows one additional call during that time. If all slots are occupied, the SDK treats the next upload as a retryable transport failure. When you supply a network executor, HTTP calls run on that executor.
-- When retries remain (`retries(int)`, default 3) and the next retry wait (ordinary backoff or `Retry-After`, capped at 5 minutes) exceeds the remaining cycle budget, the SDK frees the worker thread and schedules the retry in the background instead of discarding the batch. On the final attempt (when no retries remain), `Callback.failure` is invoked immediately. Each message receives one terminal `Callback.success` or `Callback.failure`.
-- A `429 Too Many Requests` response pauses every batch of the client for the `Retry-After` time (or the backoff time when the header is missing). A batch that would wait longer than its cycle budget is scheduled in the background. This wait does not use a retry.
-- `analytics.flush()` enqueues a flush signal for background upload and returns without waiting for HTTP delivery. If the internal queue is configured with a finite `queueCapacity` and is full, `flush()` waits until queue space becomes available. The 45-second cycle and 1-second cancellation grace bound SDK-controlled retry waits and the wait for HTTP execution. Callbacks run synchronously on the batch worker. A slow callback can delay the next batch beyond that time.
-- `analytics.shutdown()` cancels pending background retries. Each message in a canceled batch receives `Callback.failure` with the last failure of its batch. A batch that a `429` pause held before its first attempt receives a `RudderHttpException` with status `429`.
+### Waiting for delivery
+
+`analytics.flush()` now waits for batches queued before the call, including uploads already in flight. One 45-second deadline covers queue admission, waiting for workers, active requests, and backoff across all those batches. Flush can finish earlier when delivery completes or when every outstanding batch has its next retry scheduled at or beyond the deadline. The client continues delivery in the background.
+
+Call `analytics.flushWithReport()` to use the same wait and receive a read-only snapshot keyed by SDK batch sequence number. Each entry describes the latest failed attempt for one retained batch. An active first attempt has no failure to report. Use the terminal callbacks to track delivery of individual messages.
+
+### Callbacks
+
+- Existing `Callback.success` and `Callback.failure` handlers receive only terminal outcomes. Each message receives one terminal callback.
+- Override the new default method `Callback.retrying(Message, DeliveryException)` to receive diagnostics for messages retained at flush return. A retrying report has `getKind() == RETRYING` and `isFinal() == false`. Leave resubmission to the client.
+- The SDK queues retrying callbacks before returning. It waits for them only within the remaining foreground budget. A slow callback can finish later. `flushWithReport()` makes the snapshot available to the caller immediately at return. A message's terminal callback follows its retrying callback, including when a callback throws.
+- `DeliveryException` extends `IOException`. It exposes the outcome kind, retry reason, HTTP attempts started, and elapsed milliseconds. Exhaustion of either retry budget produces `RETRY_EXHAUSTED` with `isFinal() == true`. For an HTTP response, `RudderHttpException` also exposes `getStatusCode()`, `getStatusText()`, and `getReason()`. The SDK reads up to 64 KiB of the response body for diagnostics. A transport failure carries its underlying cause and has no HTTP response fields.
+
+### Retry and shutdown
+
+- The SDK retries transport failures and HTTP `408`, `429`, and `5xx` responses. Backoff uses jitter, a 100 ms base, and a 10 s cap. The default allows three retries after the first attempt. The batch keeps the original attempt count and five-minute elapsed budget across foreground and background work. If the next attempt cannot start within the budget, the SDK reports final exhaustion.
+- The SDK honors `Retry-After` up to five minutes. A `429` pauses all batches for the same client. Waiting for the pause before a batch's first send consumes zero attempts.
+- The upload worker caps the HTTP call timeout at the remaining worker and elapsed budgets. A shorter configured OkHttp timeout still applies. The SDK disables OkHttp connection retries so the SDK controls HTTP 408 replays. A call such as a blocked DNS lookup can outlive cancellation. Its result is discarded and its transport slot stays occupied until the call exits.
+- Supplied executors run HTTP requests. Batch worker concurrency follows a bounded pool's maximum size. Cached and opaque executors use up to 32 slots. When all slots remain occupied by earlier calls, the SDK treats a new submission as a retryable transport failure.
+- `analytics.shutdown()` cancels scheduled background retries. It calls `Callback.failure` for their messages on the thread calling `shutdown()`, so a slow failure handler can block the caller. If an earlier retrying callback is still running, the SDK delivers the final callback after it finishes. A batch held before its first send by a `429` pause reports that status and zero HTTP attempts.
 
 ```java
 import com.rudderstack.sdk.java.analytics.Callback;
+import com.rudderstack.sdk.java.analytics.DeliveryException;
 import com.rudderstack.sdk.java.analytics.RudderAnalytics;
 import com.rudderstack.sdk.java.analytics.RudderHttpException;
 import com.rudderstack.sdk.java.analytics.messages.Message;
@@ -61,6 +74,12 @@ RudderAnalytics analytics = RudderAnalytics
       @Override
       public void success(Message message) {
         // Delivery succeeded.
+      }
+
+      @Override
+      public void retrying(Message message, DeliveryException failure) {
+        System.err.printf("Client still owns %s after %d attempts (%s)%n",
+            message.messageId(), failure.getAttempts(), failure.getRetryReason());
       }
 
       @Override
