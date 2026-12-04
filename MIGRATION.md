@@ -41,9 +41,12 @@ RudderAnalytics analytics = RudderAnalytics
 - Failed HTTP uploads now pass a `RudderHttpException` (a subclass of `IOException`) to `Callback.failure(Message, Throwable)`.
 - `RudderHttpException` exposes `getStatusCode()`, `getStatusText()`, and `getReason()` (extracted from the server response body when available), both for non-retryable responses (such as `401 Unauthorized`) and when retries are exhausted on `429` or `5xx` responses.
 - Exhausted transport retries pass an `IOException` whose cause is the underlying transport `IOException`.
-- Default retry backoff (`1s` base, `15s` cap) and each upload retry cycle are bounded to a 45-second deadline applied across both retry waits and in-flight HTTP calls (without lengthening a shorter caller-configured OkHttp call timeout).
+- Default retry backoff is `1s` base and `15s` cap. Each upload retry cycle has a 45-second budget. The budget covers retry waits and in-flight HTTP calls. The SDK does not lengthen a shorter OkHttp call timeout that you configure.
+- The upload worker waits for an in-flight call for at most the remaining budget plus 1 second. Some steps cannot be canceled, such as a blocked DNS lookup. In that case the SDK stops waiting, records a timeout for that attempt, and discards the late result. The blocked call can keep a daemon thread busy until the lookup returns, but the worker continues.
 - When retries remain (`retries(int)`, default 3) and the next retry wait (ordinary backoff or `Retry-After`, capped at 5 minutes) exceeds the remaining cycle budget, the SDK frees the worker thread and schedules the retry in the background instead of discarding the batch. On the final attempt (when no retries remain), `Callback.failure` is invoked immediately. Each message receives one terminal `Callback.success` or `Callback.failure`.
-- `analytics.flush()` enqueues a flush signal for background upload and does not wait for HTTP delivery; if the internal queue is configured with a finite `queueCapacity` and is full, `flush()` waits until queue space becomes available.
+- A `429 Too Many Requests` response pauses every batch of the client for the `Retry-After` time (or the backoff time when the header is missing). A batch that would wait longer than its cycle budget is scheduled in the background. This wait does not use a retry.
+- `analytics.flush()` enqueues a flush signal for background upload and returns without waiting for HTTP delivery. If the internal queue is configured with a finite `queueCapacity` and is full, `flush()` waits until queue space becomes available. The upload worker is busy with one batch for at most about 46 seconds (the 45-second cycle plus the 1-second grace period). After that, the batch is delivered, failed, or scheduled for a background retry.
+- `analytics.shutdown()` cancels pending background retries. Each message in a canceled batch receives `Callback.failure` with the last failure of its batch. A batch that a `429` pause held before its first attempt receives a `RudderHttpException` with status `429`.
 
 ```java
 import com.rudderstack.sdk.java.analytics.Callback;
@@ -75,4 +78,17 @@ RudderAnalytics analytics = RudderAnalytics
       }
     })
     .build();
+```
+
+## Direct `RudderService.upload()` callers
+
+`RudderService.upload(...)` is now annotated with `@Streaming`. Retrofit no longer reads a successful response body before `execute()` returns, so the HTTP call stays open until you close that body. If you call this interface directly, close the response in a `try`-with-resources block:
+
+```java
+Response<ResponseBody> response = rudderService.upload(uploadUrl, batch).execute();
+try (ResponseBody body = response.isSuccessful() ? response.body() : response.errorBody()) {
+  if (!response.isSuccessful()) {
+    System.err.println("Upload failed: " + response.code());
+  }
+}
 ```
