@@ -589,11 +589,12 @@ public class AnalyticsClient {
     if (delayMillis <= 0) {
       return;
     }
-    DeliveryPause next =
-        new DeliveryPause(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMillis), cause);
+    long now = System.nanoTime();
+    long duration = TimeUnit.MILLISECONDS.toNanos(delayMillis);
+    DeliveryPause next = new DeliveryPause(now + duration, cause);
     while (true) {
       DeliveryPause current = deliveryPause.get();
-      if (current != null && current.untilNanos - next.untilNanos >= 0) {
+      if (current != null && current.untilNanos - now >= duration) {
         return;
       }
       if (deliveryPause.compareAndSet(current, next)) {
@@ -810,7 +811,6 @@ public class AnalyticsClient {
   }
 
   static class BatchUploadTask implements Runnable {
-    private static final long MAX_RETRY_AFTER_MILLIS = TimeUnit.MINUTES.toMillis(5);
     static final long DEFAULT_MAX_RETRY_CYCLE_MILLIS = TimeUnit.SECONDS.toMillis(45);
     private static final Backo BACKO =
         Backo.builder() //
@@ -1093,7 +1093,7 @@ public class AnalyticsClient {
         }
         long requestBudget = Math.min(cycleLeft, elapsedLeft);
         if (!upload(Math.max(1, TimeUnit.NANOSECONDS.toMillis(requestBudget)))) return;
-        delay = retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attempts - 1);
+        delay = Math.max(retryAfterMillis, backo.backoff(attempts - 1));
         if (attemptFailure instanceof RudderHttpException
             && ((RudderHttpException) attemptFailure).getStatusCode() == 429) {
           client.pauseDelivery(delay, (RudderHttpException) attemptFailure);
@@ -1246,22 +1246,24 @@ public class AnalyticsClient {
     }
 
     static long parseRetryAfterMillis(String value, long nowMillis) {
-      if (value == null || value.trim().isEmpty()) return 0;
-
-      try {
-        long seconds = Long.parseLong(value.trim());
-        if (seconds <= 0) return 0;
-        return Math.min(TimeUnit.SECONDS.toMillis(seconds), MAX_RETRY_AFTER_MILLIS);
-      } catch (NumberFormatException ignored) {
+      if (value == null) return 0;
+      String header = value.trim();
+      if (header.matches("[0-9]+")) {
         try {
-          long retryAtMillis =
-              ZonedDateTime.parse(value.trim(), DateTimeFormatter.RFC_1123_DATE_TIME)
-                  .toInstant()
-                  .toEpochMilli();
-          return Math.min(Math.max(retryAtMillis - nowMillis, 0), MAX_RETRY_AFTER_MILLIS);
-        } catch (DateTimeParseException invalidDate) {
-          return 0;
+          return TimeUnit.SECONDS.toMillis(Long.parseLong(header));
+        } catch (NumberFormatException overflow) {
+          // A valid delay larger than a long exceeds any batch's elapsed budget.
+          return Long.MAX_VALUE;
         }
+      }
+      try {
+        long retryAtMillis =
+            ZonedDateTime.parse(header, DateTimeFormatter.RFC_1123_DATE_TIME)
+                .toInstant()
+                .toEpochMilli();
+        return Math.max(retryAtMillis - nowMillis, 0);
+      } catch (DateTimeParseException invalidDate) {
+        return 0;
       }
     }
   }
