@@ -17,6 +17,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
 
 import com.rudderstack.sdk.java.analytics.Callback;
+import com.rudderstack.sdk.java.analytics.DeliveryException.Kind;
 import com.rudderstack.sdk.java.analytics.Log;
 import com.rudderstack.sdk.java.analytics.RudderHttpException;
 import com.rudderstack.sdk.java.analytics.TestUtils.MessageBuilderTest;
@@ -435,10 +436,45 @@ public class RudderAnalyticsClientTest {
   }
 
   @Test
-  public void parsesRetryAfterSecondsAndCapsLargeValues() {
+  public void parsesRetryAfterSecondsWithoutShorteningLargeValues() {
     assertThat(BatchUploadTask.parseRetryAfterMillis("2", 0)).isEqualTo(2000);
-    assertThat(BatchUploadTask.parseRetryAfterMillis("9999", 0))
-        .isEqualTo(TimeUnit.MINUTES.toMillis(5));
+    assertThat(BatchUploadTask.parseRetryAfterMillis("9999", 0)).isEqualTo(9999000L);
+    assertThat(BatchUploadTask.parseRetryAfterMillis("999999999999999999999999", 0))
+        .isEqualTo(Long.MAX_VALUE);
+  }
+
+  @Test
+  public void shortRetryAfterCannotReduceClientBackoff() {
+    AnalyticsClient client = newClient();
+    TrackMessage message = TrackMessage.builder("floor").userId("user").build();
+    Batch batch = batchFor(message);
+    when(rudderService.upload(null, batch))
+        .thenReturn(Calls.response(rateLimited("1")))
+        .thenReturn(Calls.response(Response.success(200, response)));
+    Backo backoff =
+        Backo.builder().base(TimeUnit.MINUTES, 1).cap(TimeUnit.MINUTES, 1).jitter(0).build();
+
+    new BatchUploadTask(client, backoff, batch, 2, 3000, 2500).run();
+
+    verify(rudderService, times(1)).upload(null, batch);
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(message), failure.capture());
+    assertThat(((RudderHttpException) failure.getValue()).getKind())
+        .isEqualTo(Kind.RETRY_EXHAUSTED);
+  }
+
+  @Test
+  public void exhaustedBatchLeavesLongServerPauseInEffect() {
+    AnalyticsClient client = newClient();
+    TrackMessage message = TrackMessage.builder("long pause").userId("user").build();
+    Batch batch = batchFor(message);
+    when(rudderService.upload(null, batch)).thenReturn(Calls.response(rateLimited("9999")));
+
+    new BatchUploadTask(client, BACKO, batch, 2).run();
+
+    verify(rudderService, times(1)).upload(null, batch);
+    verify(callback).failure(eq(message), any(RudderHttpException.class));
+    assertThat(client.remainingPauseMillis()).isGreaterThan(TimeUnit.HOURS.toMillis(2));
   }
 
   @Test
