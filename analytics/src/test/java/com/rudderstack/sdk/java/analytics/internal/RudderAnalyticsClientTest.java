@@ -4,7 +4,6 @@ import static com.rudderstack.sdk.java.analytics.internal.FlushMessage.POISON;
 import static com.rudderstack.sdk.java.analytics.internal.StopMessage.STOP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
@@ -18,7 +17,9 @@ import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
 
 import com.rudderstack.sdk.java.analytics.Callback;
+import com.rudderstack.sdk.java.analytics.DeliveryException.Kind;
 import com.rudderstack.sdk.java.analytics.Log;
+import com.rudderstack.sdk.java.analytics.RudderHttpException;
 import com.rudderstack.sdk.java.analytics.TestUtils.MessageBuilderTest;
 import com.rudderstack.sdk.java.analytics.http.RudderService;
 import com.rudderstack.sdk.java.analytics.internal.AnalyticsClient.BatchUploadTask;
@@ -43,8 +44,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.ResponseBody;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -89,7 +92,13 @@ public class RudderAnalyticsClientTest {
   ThreadFactory threadFactory;
   @Spy LinkedBlockingQueue<Message> messageQueue;
   @Mock RudderService rudderService;
-  @Mock ExecutorService networkExecutor;
+  @Mock ExecutorService batchExecutor;
+  ExecutorService httpExecutor = Executors.newSingleThreadExecutor();
+
+  @After
+  public void stopHttpExecutor() {
+    httpExecutor.shutdownNow();
+  }
   @Mock Callback callback;
   @Mock ResponseBody response;
 
@@ -116,7 +125,8 @@ public class RudderAnalyticsClientTest {
             MAX_BATCH_SIZE,
             log,
             threadFactory,
-            networkExecutor,
+            batchExecutor,
+            httpExecutor,
             Collections.singletonList(callback),
             isShutDown);
   }
@@ -138,15 +148,15 @@ public class RudderAnalyticsClientTest {
 
     client.shutdown();
 
-    verify(networkExecutor).shutdown();
-    verify(networkExecutor).awaitTermination(1, TimeUnit.SECONDS);
+    verify(batchExecutor).shutdown();
+    verify(batchExecutor).awaitTermination(1, TimeUnit.SECONDS);
   }
 
   @Test
   public void flushInsertsPoison() throws InterruptedException {
     AnalyticsClient client = newClient();
 
-    client.flush();
+    client.signalFlush();
 
     verify(messageQueue).put(FlushMessage.POISON);
   }
@@ -218,10 +228,10 @@ public class RudderAnalyticsClientTest {
     TrackMessage second = TrackMessage.builder("qaz").userId("qux").build();
     client.enqueue(first);
     client.enqueue(second);
-    client.flush();
+    client.signalFlush();
     wait(messageQueue);
 
-    assertThat(captureBatch(networkExecutor).batch()).containsExactly(first, second);
+    assertThat(captureBatch(batchExecutor).batch()).containsExactly(first, second);
   }
 
   @Test
@@ -236,7 +246,7 @@ public class RudderAnalyticsClientTest {
     wait(messageQueue);
 
     // Verify that the executor saw the batch.
-    assertThat(captureBatch(networkExecutor).batch()).hasSize(50);
+    assertThat(captureBatch(batchExecutor).batch()).hasSize(50);
   }
 
   @Test
@@ -252,7 +262,7 @@ public class RudderAnalyticsClientTest {
 
     wait(messageQueue);
 
-    verify(networkExecutor, never()).submit(any(Runnable.class));
+    verify(batchExecutor, never()).submit(any(Runnable.class));
   }
 
   /**
@@ -280,7 +290,8 @@ public class RudderAnalyticsClientTest {
                     MAX_BATCH_SIZE * 4,
                     log,
                     threadFactory,
-                    networkExecutor,
+                    batchExecutor,
+                    httpExecutor,
                     Collections.singletonList(callback),
                     isShutDown);
 
@@ -302,7 +313,7 @@ public class RudderAnalyticsClientTest {
 //     * message batch until the message list is empty, that was forcing the code to make one last
 //     * batch of 1 msg in size bumping the number of times a batch would be submitted from 3 to 4
 //     */
-    verify(networkExecutor, times(3)).submit(any(Runnable.class));
+    verify(batchExecutor, times(3)).submit(any(Runnable.class));
   }
 
   /**
@@ -329,7 +340,7 @@ public class RudderAnalyticsClientTest {
     }
     wait(messageQueue);
     //max queue size of 50 will mean 16 items go in 1 queue
-    verify(networkExecutor, times(1)).submit(any(Runnable.class));
+    verify(batchExecutor, times(1)).submit(any(Runnable.class));
   }
 
   @Test
@@ -344,7 +355,7 @@ public class RudderAnalyticsClientTest {
     wait(messageQueue);
 
     // Verify that the executor didn't see anything.
-    verify(networkExecutor, never()).submit(any(Runnable.class));
+    verify(batchExecutor, never()).submit(any(Runnable.class));
   }
 
   static Batch batchFor(Message message) {
@@ -425,10 +436,45 @@ public class RudderAnalyticsClientTest {
   }
 
   @Test
-  public void parsesRetryAfterSecondsAndCapsLargeValues() {
+  public void parsesRetryAfterSecondsWithoutShorteningLargeValues() {
     assertThat(BatchUploadTask.parseRetryAfterMillis("2", 0)).isEqualTo(2000);
-    assertThat(BatchUploadTask.parseRetryAfterMillis("9999", 0))
-        .isEqualTo(TimeUnit.MINUTES.toMillis(5));
+    assertThat(BatchUploadTask.parseRetryAfterMillis("9999", 0)).isEqualTo(9999000L);
+    assertThat(BatchUploadTask.parseRetryAfterMillis("999999999999999999999999", 0))
+        .isEqualTo(Long.MAX_VALUE);
+  }
+
+  @Test
+  public void shortRetryAfterCannotReduceClientBackoff() {
+    AnalyticsClient client = newClient();
+    TrackMessage message = TrackMessage.builder("floor").userId("user").build();
+    Batch batch = batchFor(message);
+    when(rudderService.upload(null, batch))
+        .thenReturn(Calls.response(rateLimited("1")))
+        .thenReturn(Calls.response(Response.success(200, response)));
+    Backo backoff =
+        Backo.builder().base(TimeUnit.MINUTES, 1).cap(TimeUnit.MINUTES, 1).jitter(0).build();
+
+    new BatchUploadTask(client, backoff, batch, 2, 3000, 2500).run();
+
+    verify(rudderService, times(1)).upload(null, batch);
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(message), failure.capture());
+    assertThat(((RudderHttpException) failure.getValue()).getKind())
+        .isEqualTo(Kind.RETRY_EXHAUSTED);
+  }
+
+  @Test
+  public void exhaustedBatchLeavesLongServerPauseInEffect() {
+    AnalyticsClient client = newClient();
+    TrackMessage message = TrackMessage.builder("long pause").userId("user").build();
+    Batch batch = batchFor(message);
+    when(rudderService.upload(null, batch)).thenReturn(Calls.response(rateLimited("9999")));
+
+    new BatchUploadTask(client, BACKO, batch, 2).run();
+
+    verify(rudderService, times(1)).upload(null, batch);
+    verify(callback).failure(eq(message), any(RudderHttpException.class));
+    assertThat(client.remainingPauseMillis()).isGreaterThan(TimeUnit.HOURS.toMillis(2));
   }
 
   @Test
@@ -510,16 +556,14 @@ public class RudderAnalyticsClientTest {
     // DEFAULT_RETRIES == maxRetries
     // tries 11(one normal run + 10 retries) even though default is 50 in AnalyticsClient.java
     verify(rudderService, times(11)).upload(null, batch);
-    verify(callback)
-            .failure(
-                    eq(trackMessage),
-                    argThat(
-                            new ArgumentMatcher<IOException>() {
-                              @Override
-                              public boolean matches(IOException exception) {
-                                return exception.getMessage().equals("11 retries exhausted");
-                              }
-                            }));
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(429);
+    assertThat(httpError.getStatusText()).isEqualTo("Too Many Requests");
+    assertThat(httpError.getReason()).isEqualTo("Not Found");
+    assertThat(httpError.getMessage()).contains("Upload failed after 11 attempts");
   }
 
   @Test
@@ -542,25 +586,21 @@ public class RudderAnalyticsClientTest {
     batchUploadTask.run();
 
     // DEFAULT_RETRIES == maxRetries
-    // tries 11(one normal run + 10 retries)
+    // tries 4 (one normal run + 3 retries)
     verify(rudderService, times(4)).upload(null, batch);
-    verify(callback)
-            .failure(
-                    eq(trackMessage),
-                    argThat(
-                            new ArgumentMatcher<IOException>() {
-                              @Override
-                              public boolean matches(IOException exception) {
-                                return exception.getMessage().equals("4 retries exhausted");
-                              }
-                            }));
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(429);
+    assertThat(httpError.getMessage()).contains("Upload failed after 4 attempts");
   }
 
   @Test
   public void flushWhenNotShutDown() throws InterruptedException {
     AnalyticsClient client = newClient();
 
-    client.flush();
+    client.signalFlush();
     verify(messageQueue).put(POISON);
   }
 
@@ -569,7 +609,7 @@ public class RudderAnalyticsClientTest {
     AnalyticsClient client = newClient();
     isShutDown.set(true);
 
-    client.flush();
+    client.signalFlush();
 
     verify(messageQueue, times(0)).put(any(Message.class));
   }
@@ -614,7 +654,7 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
 
     verify(messageQueue, times(0)).put(any(Message.class));
-    verifyNoInteractions(networkExecutor, callback, rudderService);
+    verifyNoInteractions(batchExecutor, callback, rudderService);
   }
 
   @Test
@@ -623,9 +663,9 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
 
     verify(messageQueue).put(STOP);
-    verify(networkExecutor).shutdown();
-    verify(networkExecutor).awaitTermination(1, TimeUnit.SECONDS);
-    verifyNoMoreInteractions(networkExecutor);
+    verify(batchExecutor).shutdown();
+    verify(batchExecutor).awaitTermination(1, TimeUnit.SECONDS);
+    verifyNoMoreInteractions(batchExecutor);
   }
 
   @Test
@@ -637,13 +677,13 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
 
     verify(messageQueue).put(STOP);
-    verify(networkExecutor).shutdown();
-    verify(networkExecutor).awaitTermination(1, TimeUnit.SECONDS);
-    verify(networkExecutor).submit(any(AnalyticsClient.BatchUploadTask.class));
+    verify(batchExecutor).shutdown();
+    verify(batchExecutor).awaitTermination(1, TimeUnit.SECONDS);
+    verify(batchExecutor).submit(any(AnalyticsClient.BatchUploadTask.class));
 
-    InOrder shutdownOrder = inOrder(networkExecutor);
-    shutdownOrder.verify(networkExecutor).submit(any(AnalyticsClient.BatchUploadTask.class));
-    shutdownOrder.verify(networkExecutor).shutdown();
+    InOrder shutdownOrder = inOrder(batchExecutor);
+    shutdownOrder.verify(batchExecutor).submit(any(AnalyticsClient.BatchUploadTask.class));
+    shutdownOrder.verify(batchExecutor).shutdown();
   }
 
   @Test
@@ -667,16 +707,382 @@ public class RudderAnalyticsClientTest {
 
     // runs once but never retries
     verify(rudderService, times(1)).upload(null, batch);
-    verify(callback)
-            .failure(
-                    eq(trackMessage),
-                    argThat(
-                            new ArgumentMatcher<IOException>() {
-                              @Override
-                              public boolean matches(IOException exception) {
-                                return exception.getMessage().equals("1 retries exhausted");
-                              }
-                            }));
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(429);
+    assertThat(httpError.getMessage()).contains("Upload failed after 1 attempt");
+  }
+
+  @Test
+  public void reportsHttpStatusCodeTextAndServerReasonOnTerminalFailure() {
+    AnalyticsClient client = newClient();
+    TrackMessage trackMessage = TrackMessage.builder("foo").userId("bar").build();
+    Batch batch = batchFor(trackMessage);
+
+    Response<ResponseBody> failResponse =
+        Response.error(
+            401, ResponseBody.create(null, "{\"error\":\"Invalid Write Key\"}"));
+    when(rudderService.upload(null, batch)).thenReturn(Calls.response(failResponse));
+
+    BatchUploadTask batchUploadTask = new BatchUploadTask(client, BACKO, batch, DEFAULT_RETRIES);
+    batchUploadTask.run();
+
+    verify(rudderService, times(1)).upload(null, batch);
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(trackMessage), failure.capture());
+    assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) failure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(401);
+    assertThat(httpError.getStatusText()).isEqualTo("Unauthorized");
+    assertThat(httpError.getReason()).isEqualTo("Invalid Write Key");
+    assertThat(httpError.getMessage())
+        .contains("401")
+        .contains("Unauthorized")
+        .contains("Invalid Write Key");
+  }
+
+  @Test
+  public void reportsNestedJsonReasonAndTransportCauseOnRetryExhaustion() {
+    AnalyticsClient client = newClient();
+    TrackMessage first = TrackMessage.builder("first").userId("bar").build();
+    Batch firstBatch = batchFor(first);
+
+    when(rudderService.upload(null, firstBatch))
+        .thenAnswer(
+            invocation ->
+                Calls.response(
+                    Response.error(
+                        503,
+                        ResponseBody.create(
+                            null, "{\"error\":{\"message\":\"backend overloaded\"}}"))));
+
+    new BatchUploadTask(client, BACKO, firstBatch, 1).run();
+
+    ArgumentCaptor<Throwable> firstFailure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(first), firstFailure.capture());
+    assertThat(firstFailure.getValue()).isInstanceOf(RudderHttpException.class);
+    RudderHttpException httpError = (RudderHttpException) firstFailure.getValue();
+    assertThat(httpError.getStatusCode()).isEqualTo(503);
+    assertThat(httpError.getStatusText()).isEqualTo("Service Unavailable");
+    assertThat(httpError.getReason()).isEqualTo("backend overloaded");
+
+    TrackMessage second = TrackMessage.builder("second").userId("bar").build();
+    Batch secondBatch = batchFor(second);
+    IOException networkError = new IOException("connection refused");
+    when(rudderService.upload(null, secondBatch)).thenAnswer(invocation -> Calls.failure(networkError));
+
+    new BatchUploadTask(client, BACKO, secondBatch, 1).run();
+
+    ArgumentCaptor<Throwable> secondFailure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(second), secondFailure.capture());
+    assertThat(secondFailure.getValue())
+        .isInstanceOf(IOException.class)
+        .hasCause(networkError)
+        .hasMessageContaining("connection refused");
+  }
+
+  @Test
+  public void schedulesBackgroundRetryWhenBackoffExceedsCycleBudgetAndTracksCumulativeAttempts()
+      throws Exception {
+    ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+    AnalyticsClient client =
+        new AnalyticsClient(
+            new LinkedBlockingQueue<Message>(),
+            null,
+            rudderService,
+            50,
+            TimeUnit.HOURS.toMillis(1),
+            1,
+            MAX_BATCH_SIZE,
+            log,
+            threadFactory,
+            batchExecutor,
+            httpExecutor,
+            Collections.singletonList(callback),
+            isShutDown);
+    try {
+      TrackMessage first = TrackMessage.builder("recover").userId("bar").build();
+      Batch firstBatch = batchFor(first);
+      Backo slowBacko =
+          Backo.builder().base(TimeUnit.SECONDS, 2).cap(TimeUnit.SECONDS, 2).build();
+
+      when(rudderService.upload(null, firstBatch))
+          .thenReturn(
+              Calls.response(
+                  Response.error(
+                      503, ResponseBody.create(null, "{\"message\":\"upstream unavailable\"}"))))
+          .thenReturn(Calls.response(Response.success(200, response)));
+
+      new BatchUploadTask(client, slowBacko, firstBatch, 1, 1000).run();
+      verify(batchExecutor, timeout(10000)).submit(retry.capture());
+      verify(callback, never()).success(first);
+      retry.getValue().run();
+
+      verify(callback, timeout(2000)).success(first);
+      verify(callback, never()).failure(eq(first), any(Throwable.class));
+
+      TrackMessage second = TrackMessage.builder("exhaust").userId("bar").build();
+      Batch secondBatch = batchFor(second);
+      when(rudderService.upload(null, secondBatch))
+          .thenAnswer(
+              invocation ->
+                  Calls.response(
+                      Response.error(
+                          503, ResponseBody.create(null, "{\"message\":\"still failing\"}"))));
+
+      new BatchUploadTask(client, slowBacko, secondBatch, 1, 1000).run();
+      verify(batchExecutor, timeout(10000).times(2)).submit(retry.capture());
+      verify(callback, never()).failure(eq(second), any(Throwable.class));
+      retry.getValue().run();
+
+      ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+      verify(callback, timeout(2000)).failure(eq(second), failure.capture());
+      assertThat(failure.getValue()).isInstanceOf(RudderHttpException.class);
+      RudderHttpException httpError = (RudderHttpException) failure.getValue();
+      assertThat(httpError.getStatusCode()).isEqualTo(503);
+      assertThat(httpError.getReason()).isEqualTo("still failing");
+      assertThat(httpError.getMessage()).contains("Upload failed after 2 attempts");
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  public void preservesShorterCallerConfiguredCallTimeout() {
+    AnalyticsClient client = newClient();
+    try {
+      TrackMessage trackMessage = TrackMessage.builder("short-timeout").userId("bar").build();
+      Batch batch = batchFor(trackMessage);
+      final okio.Timeout shortTimeout = new okio.Timeout().timeout(80, TimeUnit.MILLISECONDS);
+      Call<ResponseBody> callWithShortTimeout =
+          new Call<ResponseBody>() {
+            @Override
+            public Response<ResponseBody> execute() {
+              return Response.success(200, response);
+            }
+
+            @Override
+            public void enqueue(retrofit2.Callback<ResponseBody> cb) {}
+
+            @Override
+            public boolean isExecuted() {
+              return false;
+            }
+
+            @Override
+            public void cancel() {}
+
+            @Override
+            public boolean isCanceled() {
+              return false;
+            }
+
+            @Override
+            public Call<ResponseBody> clone() {
+              return this;
+            }
+
+            @Override
+            public okhttp3.Request request() {
+              return new okhttp3.Request.Builder()
+                  .url("https://dataplane.example.com/v1/batch")
+                  .build();
+            }
+
+            @Override
+            public okio.Timeout timeout() {
+              return shortTimeout;
+            }
+          };
+
+      when(rudderService.upload(null, batch)).thenReturn(callWithShortTimeout);
+
+      new BatchUploadTask(client, BACKO, batch, 1, 1000).run();
+
+      assertThat(shortTimeout.timeoutNanos()).isEqualTo(TimeUnit.MILLISECONDS.toNanos(80));
+      verify(callback).success(trackMessage);
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  public void resolvesStandardStatusTextWhenHttp2ReasonPhraseIsEmpty() {
+    AnalyticsClient client = newClient();
+    TrackMessage first = TrackMessage.builder("first").userId("bar").build();
+    Batch firstBatch = batchFor(first);
+    okhttp3.Request fakeReq = new okhttp3.Request.Builder().url("https://dataplane.example.com/v1/batch").build();
+
+    okhttp3.Response raw405 =
+        new okhttp3.Response.Builder()
+            .request(fakeReq)
+            .protocol(okhttp3.Protocol.HTTP_2)
+            .code(405)
+            .message("")
+            .body(ResponseBody.create(null, "{\"error\":\"method denied\"}"))
+            .build();
+    when(rudderService.upload(null, firstBatch))
+        .thenReturn(Calls.response(Response.error(raw405.body(), raw405)));
+
+    new BatchUploadTask(client, BACKO, firstBatch, 1).run();
+
+    ArgumentCaptor<Throwable> firstFailure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(first), firstFailure.capture());
+    RudderHttpException err405 = (RudderHttpException) firstFailure.getValue();
+    assertThat(err405.getStatusCode()).isEqualTo(405);
+    assertThat(err405.getStatusText()).isEqualTo("Method Not Allowed");
+    assertThat(err405.getReason()).isEqualTo("method denied");
+
+    TrackMessage second = TrackMessage.builder("second").userId("bar").build();
+    Batch secondBatch = batchFor(second);
+    when(rudderService.upload(null, secondBatch))
+        .thenAnswer(
+            invocation -> {
+              okhttp3.Response raw501 =
+                  new okhttp3.Response.Builder()
+                      .request(fakeReq)
+                      .protocol(okhttp3.Protocol.HTTP_2)
+                      .code(501)
+                      .message("")
+                      .body(ResponseBody.create(null, "{\"error\":\"not implemented\"}"))
+                      .build();
+              return Calls.response(Response.error(raw501.body(), raw501));
+            });
+
+    new BatchUploadTask(client, BACKO, secondBatch, 0).run();
+
+    ArgumentCaptor<Throwable> secondFailure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(second), secondFailure.capture());
+    RudderHttpException err501 = (RudderHttpException) secondFailure.getValue();
+    assertThat(err501.getStatusCode()).isEqualTo(501);
+    assertThat(err501.getStatusText()).isEqualTo("Not Implemented");
+    assertThat(err501.getReason()).isEqualTo("not implemented");
+  }
+
+  @Test
+  public void schedulesBackgroundRetryWhenRetryAfterExceedsCycleBudget() throws Exception {
+    ExecutorService realExecutor = Executors.newSingleThreadExecutor();
+    AnalyticsClient client =
+        new AnalyticsClient(
+            new LinkedBlockingQueue<Message>(),
+            null,
+            rudderService,
+            50,
+            TimeUnit.HOURS.toMillis(1),
+            2,
+            MAX_BATCH_SIZE,
+            log,
+            threadFactory,
+            realExecutor,
+            httpExecutor,
+            Collections.singletonList(callback),
+            isShutDown);
+    try {
+      TrackMessage trackMessage = TrackMessage.builder("foo").userId("bar").build();
+      Batch batch = batchFor(trackMessage);
+      okhttp3.Request fakeReq =
+          new okhttp3.Request.Builder().url("https://dataplane.example.com/v1/batch").build();
+      okhttp3.Response raw429 =
+          new okhttp3.Response.Builder()
+              .request(fakeReq)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(429)
+              .message("Too Many Requests")
+              .header("Retry-After", "1")
+              .body(ResponseBody.create(null, "{\"error\":\"rate limited\"}"))
+              .build();
+      Response<ResponseBody> successResponse = Response.success(200, response);
+
+      when(rudderService.upload(null, batch))
+          .thenReturn(Calls.response(Response.error(raw429.body(), raw429)))
+          .thenReturn(Calls.response(successResponse));
+
+      // Budget (50ms) is shorter than Retry-After (1000ms): first task returns quickly
+      // and schedules the background retry instead of discarding the batch.
+      long startNanos = System.nanoTime();
+      new BatchUploadTask(client, BACKO, batch, 2, 50).run();
+      long firstCycleMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+      assertThat(firstCycleMillis).isLessThan(500L);
+
+      verify(callback, timeout(3000)).success(trackMessage);
+      verify(callback, never()).failure(eq(trackMessage), any(Throwable.class));
+      verify(rudderService, times(2)).upload(null, batch);
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  public void cancelsInFlightHttpCallWhenCycleBudgetExpires() throws Exception {
+    AnalyticsClient client = newClient();
+    try {
+      TrackMessage trackMessage = TrackMessage.builder("slow").userId("bar").build();
+      Batch batch = batchFor(trackMessage);
+      final java.util.concurrent.CountDownLatch canceled = new java.util.concurrent.CountDownLatch(1);
+
+      Call<ResponseBody> stallingCall =
+          new Call<ResponseBody>() {
+            private volatile boolean isCanceled;
+
+            @Override
+            public Response<ResponseBody> execute() throws IOException {
+              try {
+                canceled.await(5, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              throw new IOException("Canceled");
+            }
+
+            @Override
+            public void enqueue(retrofit2.Callback<ResponseBody> cb) {}
+
+            @Override
+            public boolean isExecuted() {
+              return false;
+            }
+
+            @Override
+            public void cancel() {
+              isCanceled = true;
+              canceled.countDown();
+            }
+
+            @Override
+            public boolean isCanceled() {
+              return isCanceled;
+            }
+
+            @Override
+            public Call<ResponseBody> clone() {
+              return this;
+            }
+
+            @Override
+            public okhttp3.Request request() {
+              return new okhttp3.Request.Builder().url("https://dataplane.example.com/v1/batch").build();
+            }
+
+            @Override
+            public okio.Timeout timeout() {
+              return okio.Timeout.NONE;
+            }
+          };
+
+      when(rudderService.upload(null, batch)).thenReturn(stallingCall);
+
+      long startNanos = System.nanoTime();
+      new BatchUploadTask(client, BACKO, batch, 0, 100).run();
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+      assertThat(elapsedMillis).isLessThan(1500L);
+      assertThat(stallingCall.isCanceled()).isTrue();
+      verify(callback).failure(eq(trackMessage), any(IOException.class));
+    } finally {
+      client.shutdown();
+    }
   }
 /*
   *
@@ -867,7 +1273,7 @@ public class RudderAnalyticsClientTest {
     // Message is above MSG/BATCH size limit so it should not be put in queue
     verify(messageQueue, never()).put(message);
     // And since it was never in the queue, it was never submitted in batch
-    verify(networkExecutor, never()).submit(any(AnalyticsClient.BatchUploadTask.class));
+    verify(batchExecutor, never()).submit(any(AnalyticsClient.BatchUploadTask.class));
   }
 
   @Test
@@ -892,7 +1298,7 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
     while (!isShutDown.get()) {}
 
-    verify(networkExecutor, times(1)).submit(any(AnalyticsClient.BatchUploadTask.class));
+    verify(batchExecutor, times(1)).submit(any(AnalyticsClient.BatchUploadTask.class));
   }
 
   /**
@@ -920,7 +1326,8 @@ public class RudderAnalyticsClientTest {
                     MAX_BATCH_SIZE * 4,
                     log,
                     threadFactory,
-                    networkExecutor,
+                    batchExecutor,
+                    httpExecutor,
                     Collections.singletonList(callback),
                     isShutDown);
 
@@ -938,7 +1345,7 @@ public class RudderAnalyticsClientTest {
 
     client.shutdown();
     while (!isShutDown.get()) {}
-    verify(networkExecutor, times(1)).submit(any(Runnable.class));
+    verify(batchExecutor, times(1)).submit(any(Runnable.class));
   }
 
   /**
@@ -961,7 +1368,8 @@ public class RudderAnalyticsClientTest {
                     MAX_BATCH_SIZE * 4,
                     log,
                     threadFactory,
-                    networkExecutor,
+                    batchExecutor,
+                    httpExecutor,
                     Collections.singletonList(callback),
                     isShutDown);
 
@@ -984,7 +1392,7 @@ public class RudderAnalyticsClientTest {
      * message batch until the message list is empty, that was forcing the code to make one last
      * batch of 1 msg in size bumping the number of times a batch would be submitted from 7 to 8
      */
-    verify(networkExecutor, times(7)).submit(any(Runnable.class));
+    verify(batchExecutor, times(7)).submit(any(Runnable.class));
   }
 
   @Test
@@ -1000,7 +1408,8 @@ public class RudderAnalyticsClientTest {
                     MAX_BATCH_SIZE * 4,
                     log,
                     threadFactory,
-                    networkExecutor,
+                    batchExecutor,
+                    httpExecutor,
                     Collections.singletonList(callback),
                     isShutDown);
 
@@ -1017,6 +1426,324 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
     while (!isShutDown.get()) {}
 
-    verify(networkExecutor, times(19)).submit(any(Runnable.class));
+    verify(batchExecutor, times(19)).submit(any(Runnable.class));
+  }
+
+  @Test
+  public void throwingSuccessCallbackDoesNotInvokeFailureCallback() {
+    Callback throwingCallback = Mockito.mock(Callback.class);
+    Callback healthyCallback = Mockito.mock(Callback.class);
+    TrackMessage trackMessage = TrackMessage.builder("success-throws").userId("bar").build();
+    Batch batch = batchFor(trackMessage);
+    Mockito.doThrow(new IllegalStateException("boom"))
+        .when(throwingCallback)
+        .success(trackMessage);
+
+    AnalyticsClient client =
+        new AnalyticsClient(
+            messageQueue,
+            null,
+            rudderService,
+            50,
+            TimeUnit.HOURS.toMillis(1),
+            1,
+            MAX_BATCH_SIZE,
+            log,
+            threadFactory,
+            batchExecutor,
+            httpExecutor,
+            Arrays.asList(throwingCallback, healthyCallback),
+            isShutDown);
+    try {
+      when(rudderService.upload(null, batch)).thenReturn(Calls.response(response));
+
+      new BatchUploadTask(client, BACKO, batch, 1).run();
+
+      verify(throwingCallback).success(trackMessage);
+      verify(throwingCallback, never()).failure(any(Message.class), any(Throwable.class));
+      verify(healthyCallback).success(trackMessage);
+      verify(healthyCallback, never()).failure(any(Message.class), any(Throwable.class));
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  public void lateWakeFromBackoffSchedulesRemainingAttemptInNewCycle() throws Exception {
+    AtomicInteger submissions = new AtomicInteger();
+    ExecutorService realNetworkExecutor =
+        new java.util.concurrent.ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<Runnable>(),
+            runnable -> new Thread(runnable, "next-cycle")) {
+          @Override
+          public void execute(Runnable command) {
+            submissions.incrementAndGet();
+            super.execute(command);
+          }
+        };
+    AnalyticsClient client =
+        new AnalyticsClient(
+            messageQueue,
+            null,
+            rudderService,
+            50,
+            TimeUnit.HOURS.toMillis(1),
+            1,
+            MAX_BATCH_SIZE,
+            log,
+            threadFactory,
+            realNetworkExecutor,
+            httpExecutor,
+            Collections.singletonList(callback),
+            isShutDown);
+    try {
+      TrackMessage trackMessage = TrackMessage.builder("late-wake").userId("bar").build();
+      Batch batch = batchFor(trackMessage);
+      java.util.List<String> attemptThreads =
+          java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+      when(rudderService.upload(null, batch))
+          .thenAnswer(
+              invocation -> {
+                attemptThreads.add(Thread.currentThread().getName());
+                if (attemptThreads.size() == 1) {
+                  return Calls.response(
+                      Response.error(503, ResponseBody.create(null, "{\"error\":\"busy\"}")));
+                }
+                return Calls.response(response);
+              });
+
+      // The backoff (50 ms) fits in the cycle (500 ms), but the thread wakes after the deadline.
+      Backo tightBacko = Backo.builder().base(TimeUnit.MILLISECONDS, 50).factor(1).build();
+      AtomicInteger sleeps = new AtomicInteger();
+      String testThreadName = Thread.currentThread().getName();
+      Thread.currentThread().setName("first-cycle");
+      try {
+        new BatchUploadTask(client, tightBacko, batch, 1, 500) {
+          @Override
+          void sleep(long millis) throws InterruptedException {
+            sleeps.incrementAndGet();
+            Thread.sleep(millis + 600);
+          }
+        }.run();
+      } finally {
+        Thread.currentThread().setName(testThreadName);
+      }
+
+      verify(callback, timeout(2000)).success(trackMessage);
+      verify(callback, never()).failure(any(Message.class), any(Throwable.class));
+      assertThat(sleeps.get()).isEqualTo(1);
+      assertThat(submissions.get()).isEqualTo(1);
+      assertThat(attemptThreads).containsExactly("first-cycle", "next-cycle");
+    } finally {
+      client.shutdown();
+      realNetworkExecutor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void retryAfterPauseDefersTheNextBatchOfTheSameClient() throws Exception {
+    ExecutorService realExecutor = Executors.newSingleThreadExecutor();
+    AnalyticsClient client = newClientWithExecutor(realExecutor, 2);
+    try {
+      TrackMessage first = TrackMessage.builder("first").userId("bar").build();
+      TrackMessage second = TrackMessage.builder("second").userId("bar").build();
+      Batch firstBatch = batchFor(first);
+      Batch secondBatch = batchFor(second);
+      java.util.concurrent.atomic.AtomicLong secondSentNanos =
+          new java.util.concurrent.atomic.AtomicLong();
+      when(rudderService.upload(null, firstBatch))
+          .thenReturn(Calls.response(rateLimited("1")))
+          .thenReturn(Calls.response(Response.success(200, response)));
+      when(rudderService.upload(null, secondBatch))
+          .thenAnswer(
+              invocation -> {
+                secondSentNanos.compareAndSet(0L, System.nanoTime());
+                return Calls.response(Response.success(200, response));
+              });
+
+      long startNanos = System.nanoTime();
+      // Retry-After (1 s) is longer than each cycle (50 ms): both tasks return at once.
+      new BatchUploadTask(client, BACKO, firstBatch, 2, 50).run();
+      new BatchUploadTask(client, BACKO, secondBatch, 2, 50).run();
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos))
+          .isLessThan(500L);
+      verify(rudderService, never()).upload(null, secondBatch);
+
+      verify(callback, timeout(3000)).success(first);
+      verify(callback, timeout(3000)).success(second);
+      verify(callback, never()).failure(any(Message.class), any(Throwable.class));
+      verify(rudderService, times(1)).upload(null, secondBatch);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(secondSentNanos.get() - startNanos))
+          .isGreaterThanOrEqualTo(900L);
+    } finally {
+      client.shutdown();
+      realExecutor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void retryAfterPauseInsideTheCycleDelaysTheNextBatch() throws Exception {
+    AnalyticsClient client = newClient();
+    try {
+      TrackMessage first = TrackMessage.builder("first").userId("bar").build();
+      TrackMessage second = TrackMessage.builder("second").userId("bar").build();
+      Batch firstBatch = batchFor(first);
+      Batch secondBatch = batchFor(second);
+      when(rudderService.upload(null, firstBatch)).thenReturn(Calls.response(rateLimited("1")));
+      when(rudderService.upload(null, secondBatch))
+          .thenReturn(Calls.response(Response.success(200, response)));
+
+      // The first batch has no retries left. Its 429 still pauses the client.
+      new BatchUploadTask(client, BACKO, firstBatch, 0, 5000).run();
+      verify(callback).failure(eq(first), any(RudderHttpException.class));
+
+      long startNanos = System.nanoTime();
+      new BatchUploadTask(client, BACKO, secondBatch, 0, 5000).run();
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos))
+          .isGreaterThanOrEqualTo(800L);
+      verify(callback).success(second);
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  public void shutdownReportsRateLimitForBatchHeldByPause() throws Exception {
+    AnalyticsClient client = newClient();
+    TrackMessage first = TrackMessage.builder("first").userId("bar").build();
+    TrackMessage second = TrackMessage.builder("second").userId("bar").build();
+    Batch firstBatch = batchFor(first);
+    Batch secondBatch = batchFor(second);
+    when(rudderService.upload(null, firstBatch)).thenReturn(Calls.response(rateLimited("60")));
+
+    new BatchUploadTask(client, BACKO, firstBatch, 2, 50).run();
+    new BatchUploadTask(client, BACKO, secondBatch, 2, 50).run();
+    client.shutdown();
+
+    verify(rudderService, never()).upload(null, secondBatch);
+    ArgumentCaptor<Throwable> secondFailure = ArgumentCaptor.forClass(Throwable.class);
+    verify(callback).failure(eq(second), secondFailure.capture());
+    RudderHttpException error = (RudderHttpException) secondFailure.getValue();
+    assertThat(error.getStatusCode()).isEqualTo(429);
+    assertThat(error.getReason()).isEqualTo("slow down");
+    assertThat(error.getMessage()).startsWith("Delivery paused by rate limiting after 0 attempts");
+    verify(callback).failure(eq(first), any(RudderHttpException.class));
+  }
+
+  @Test
+  public void uploadTaskStopsWaitingForCallThatIgnoresCancellation() throws Exception {
+    AnalyticsClient client = newClient();
+    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+    ResponseBody lateBody = Mockito.mock(ResponseBody.class);
+    try {
+      TrackMessage trackMessage = TrackMessage.builder("dns").userId("bar").build();
+      Batch batch = batchFor(trackMessage);
+      AtomicBoolean canceled = new AtomicBoolean();
+      // Like a blocked DNS lookup: cancel() does not unblock execute().
+      Call<ResponseBody> blockedCall =
+          new Call<ResponseBody>() {
+            @Override
+            public Response<ResponseBody> execute() {
+              try {
+                release.await(10, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              return Response.success(200, lateBody);
+            }
+
+            @Override
+            public void enqueue(retrofit2.Callback<ResponseBody> cb) {}
+
+            @Override
+            public boolean isExecuted() {
+              return false;
+            }
+
+            @Override
+            public void cancel() {
+              canceled.set(true);
+            }
+
+            @Override
+            public boolean isCanceled() {
+              return canceled.get();
+            }
+
+            @Override
+            public Call<ResponseBody> clone() {
+              return this;
+            }
+
+            @Override
+            public okhttp3.Request request() {
+              return new okhttp3.Request.Builder()
+                  .url("https://dataplane.example.com/v1/batch")
+                  .build();
+            }
+
+            @Override
+            public okio.Timeout timeout() {
+              return okio.Timeout.NONE;
+            }
+          };
+      when(rudderService.upload(null, batch)).thenReturn(blockedCall);
+
+      long startNanos = System.nanoTime();
+      new BatchUploadTask(client, BACKO, batch, 0, 100).run();
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+      assertThat(elapsedMillis)
+          .isLessThan(1100L);
+      assertThat(canceled.get()).isTrue();
+      ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+      verify(callback).failure(eq(trackMessage), failure.capture());
+      assertThat(failure.getValue()).isInstanceOf(IOException.class);
+      assertThat(failure.getValue().getCause()).isInstanceOf(java.io.InterruptedIOException.class);
+
+      // The late success belongs to nobody: its body is closed and no callback runs.
+      release.countDown();
+      verify(lateBody, timeout(2000)).close();
+      verify(callback, never()).success(any(Message.class));
+    } finally {
+      release.countDown();
+      client.shutdown();
+    }
+  }
+
+  private AnalyticsClient newClientWithExecutor(ExecutorService executor, int retries) {
+    return new AnalyticsClient(
+        new LinkedBlockingQueue<Message>(),
+        null,
+        rudderService,
+        50,
+        TimeUnit.HOURS.toMillis(1),
+        retries,
+        MAX_BATCH_SIZE,
+        log,
+        threadFactory,
+        executor,
+        httpExecutor,
+        Collections.singletonList(callback),
+        isShutDown);
+  }
+
+  private static Response<ResponseBody> rateLimited(String retryAfter) {
+    okhttp3.Request request =
+        new okhttp3.Request.Builder().url("https://dataplane.example.com/v1/batch").build();
+    okhttp3.Response raw =
+        new okhttp3.Response.Builder()
+            .request(request)
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(429)
+            .message("Too Many Requests")
+            .header("Retry-After", retryAfter)
+            .body(ResponseBody.create(null, "{\"error\":\"slow down\"}"))
+            .build();
+    return Response.error(raw.body(), raw);
   }
 }

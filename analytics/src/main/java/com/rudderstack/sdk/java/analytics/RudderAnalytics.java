@@ -8,22 +8,30 @@ import com.rudderstack.sdk.java.analytics.http.RudderService;
 import com.rudderstack.sdk.java.analytics.internal.AnalyticsClient;
 import com.rudderstack.sdk.java.analytics.messages.Message;
 import com.rudderstack.sdk.java.analytics.messages.MessageBuilder;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import okhttp3.ConnectionSpec;
 import okhttp3.HttpUrl;
+import okhttp3.Interceptor;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 import okhttp3.TlsVersion;
 import okhttp3.logging.HttpLoggingInterceptor;
 import retrofit2.Retrofit;
 import retrofit2.converter.gson.GsonConverterFactory;
-import javax.annotation.Nullable;
 
 /**
  * The entry point into the Rudderstack for Java library.
@@ -88,9 +96,22 @@ public class RudderAnalytics {
     return client.offer(message);
   }
 
-  /** Flush events in the message queue. */
+  /**
+   * Wait up to 45 seconds for queued uploads. Pending retries continue in the background. See
+   * {@link Callback#retrying} for retained failures. Callbacks should return promptly.
+   */
   public void flush() {
     client.flush();
+  }
+
+  /**
+   * Flush with the same deadline as {@link #flush()} and return a snapshot of retained batches with
+   * a failed attempt, keyed by SDK batch sequence number. Each value describes the latest failure
+   * at handoff. A batch that has never failed has no entry. Callback execution may continue after
+   * the deadline.
+   */
+  public Map<Integer, DeliveryException> flushWithReport() {
+    return client.flush();
   }
 
   /** Stops this instance from processing further requests. */
@@ -132,10 +153,9 @@ public class RudderAnalytics {
     private final String writeKey;
     private OkHttpClient client;
     private Log log;
-    /**
-     * &#064;Deprecated  use {@link #getDataPlaneUrl()}
-     */
+    /** &#064;Deprecated use {@link #getDataPlaneUrl()} */
     @Deprecated public HttpUrl endpoint;
+
     public HttpUrl uploadURL;
     private String userAgent = DEFAULT_USER_AGENT;
     private List<MessageTransformer> messageTransformers;
@@ -192,9 +212,7 @@ public class RudderAnalytics {
       return setDataPlaneUrl(endpoint);
     }
 
-    /**
-     * Set the required dataPlaneUrl that this client should upload events to.
-     */
+    /** Set the required dataPlaneUrl that this client should upload events to. */
     public Builder setDataPlaneUrl(String dataPlaneUrl) {
       if (dataPlaneUrl == null) {
         throw new NullPointerException("dataPlaneUrl cannot be null.");
@@ -211,10 +229,7 @@ public class RudderAnalytics {
       return this;
     }
 
-    /**
-     *
-     * @return dataPlaneUrl (your data-plane url)
-     */
+    /** @return dataPlaneUrl (your data-plane url) */
     @Nullable
     public HttpUrl getDataPlaneUrl() {
       return this.endpoint;
@@ -223,7 +238,7 @@ public class RudderAnalytics {
     /**
      * Set a full upload URL (host and path) that this client should upload events to.
      *
-     * Segment compatibility.
+     * <p>Segment compatibility.
      */
     public Builder setUploadURL(String uploadURL) {
       if (uploadURL == null || uploadURL.trim().length() == 0) {
@@ -451,8 +466,11 @@ public class RudderAnalytics {
       OkHttpClient.Builder builder =
           client
               .newBuilder()
+              .retryOnConnectionFailure(
+                  false) // The SDK owns the attempt budget, including HTTP 408.
               .addInterceptor(new AnalyticsRequestInterceptor(writeKey, userAgent))
-              .addInterceptor(interceptor);
+              .addInterceptor(interceptor)
+              .addInterceptor(new ErrorResponseBufferingInterceptor());
 
       if (forceTlsV1) {
         ConnectionSpec connectionSpec =
@@ -497,6 +515,53 @@ public class RudderAnalytics {
               callbacks);
 
       return new RudderAnalytics(analyticsClient, messageTransformers, messageInterceptors, log);
+    }
+  }
+
+  /**
+   * Buffers non-2xx error bodies before Retrofit parses the response so a stalled or truncated
+   * error stream cannot obscure the HTTP status code, status text, or Retry-After header.
+   */
+  static final class ErrorResponseBufferingInterceptor implements Interceptor {
+    @Override
+    public Response intercept(Chain chain) throws IOException {
+      // An application interceptor can send several exchanges for one call. Clear the metadata of
+      // an earlier exchange, so that a later transport failure is not reported as its HTTP status.
+      AnalyticsClient.clearCapturedHttpError();
+      Response response = chain.proceed(chain.request());
+      ResponseBody rawBody = response.body();
+      if (response.isSuccessful() || rawBody == null) {
+        return response;
+      }
+      String retryAfter = response.header("Retry-After");
+      AnalyticsClient.recordCapturedHttpError(response.code(), response.message(), retryAfter, "");
+      MediaType contentType = rawBody.contentType();
+      byte[] captured = readUpToLimit(rawBody);
+      AnalyticsClient.recordCapturedHttpError(
+          response.code(),
+          response.message(),
+          retryAfter,
+          new String(captured, java.nio.charset.StandardCharsets.UTF_8));
+      return response.newBuilder().body(ResponseBody.create(captured, contentType)).build();
+    }
+
+    private static byte[] readUpToLimit(ResponseBody body) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      byte[] buffer = new byte[1024];
+      try (InputStream in = body.byteStream()) {
+        int remaining = AnalyticsClient.MAX_ERROR_BODY_BYTES;
+        int read;
+        while (remaining > 0
+            && (read = in.read(buffer, 0, Math.min(buffer.length, remaining))) != -1) {
+          out.write(buffer, 0, read);
+          remaining -= read;
+        }
+      } catch (IOException ignored) {
+        // Keep any partial bytes already received and preserve HTTP status/headers.
+      } finally {
+        body.close();
+      }
+      return out.toByteArray();
     }
   }
 }
