@@ -37,8 +37,7 @@ class Platform {
   }
 
   ExecutorService defaultNetworkExecutor() {
-    // Uploads normally run one at a time. A second thread can serve the next batch
-    // if the previous call remains stuck after cancellation.
+    // Two transport slots allow another batch to progress if one call remains blocked.
     ThreadFactory factory = defaultThreadFactory();
     return new ThreadPoolExecutor(
         1,

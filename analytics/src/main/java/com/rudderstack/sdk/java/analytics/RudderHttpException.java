@@ -1,11 +1,9 @@
 package com.rudderstack.sdk.java.analytics;
 
-import java.io.IOException;
-
 /**
  * Exception passed to {@link Callback#failure} when an HTTP upload fails with a non-2xx response.
  */
-public class RudderHttpException extends IOException {
+public class RudderHttpException extends DeliveryException {
   private final int statusCode;
   private final String statusText;
   private final String reason;
@@ -16,7 +14,24 @@ public class RudderHttpException extends IOException {
 
   public RudderHttpException(
       int statusCode, String statusText, String reason, String summaryPrefix) {
-    super(formatMessage(statusCode, statusText, reason, summaryPrefix));
+    this(statusCode, statusText, reason, summaryPrefix, Kind.TERMINAL, 1, 0);
+  }
+
+  public RudderHttpException(
+      int statusCode,
+      String statusText,
+      String reason,
+      String summaryPrefix,
+      Kind kind,
+      int attempts,
+      long elapsedMillis) {
+    super(
+        formatMessage(statusCode, statusText, reason, summaryPrefix),
+        null,
+        kind,
+        statusCode == 401 ? "invalid-write-key" : "server-" + statusCode,
+        attempts,
+        elapsedMillis);
     this.statusCode = statusCode;
     this.statusText = statusText != null ? statusText : "";
     this.reason = reason != null ? reason : "";
