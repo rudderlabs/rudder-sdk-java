@@ -9,13 +9,11 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
-
 import com.rudderstack.sdk.java.analytics.AnalyticsVersion;
 import com.rudderstack.sdk.java.analytics.Callback;
 import com.rudderstack.sdk.java.analytics.Log;
 import com.rudderstack.sdk.java.analytics.RudderHttpException;
 import com.rudderstack.sdk.java.analytics.http.RudderService;
-import okhttp3.ResponseBody;
 import com.rudderstack.sdk.java.analytics.messages.Batch;
 import com.rudderstack.sdk.java.analytics.messages.Message;
 import com.segment.backo.Backo;
@@ -47,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.HttpUrl;
+import okhttp3.ResponseBody;
 import retrofit2.Call;
 import retrofit2.Response;
 
@@ -161,7 +160,7 @@ public class AnalyticsClient {
         flushIntervalInMillis,
         flushIntervalInMillis,
         TimeUnit.MILLISECONDS);
-    //log the version
+    // log the version
     log.print(DEBUG, AnalyticsVersion.get());
   }
 
@@ -271,6 +270,65 @@ public class AnalyticsClient {
 
       log.print(
           VERBOSE, "Analytics client shut down in %s ms", (System.currentTimeMillis() - start));
+    }
+  }
+
+  private static final ThreadLocal<CapturedHttpError> CAPTURED_HTTP_ERROR = new ThreadLocal<>();
+  private static final ThreadLocal<Boolean> CAPTURE_ACTIVE = new ThreadLocal<>();
+
+  /** Internal capture of non-2xx HTTP metadata before error body buffering can time out. */
+  public static final class CapturedHttpError {
+    final int statusCode;
+    final String statusMessage;
+    final String retryAfterHeader;
+    final String errorBody;
+
+    CapturedHttpError(
+        int statusCode, String statusMessage, String retryAfterHeader, String errorBody) {
+      this.statusCode = statusCode;
+      this.statusMessage = statusMessage;
+      this.retryAfterHeader = retryAfterHeader;
+      this.errorBody = errorBody;
+    }
+  }
+
+  public static void recordCapturedHttpError(
+      int statusCode, String statusMessage, String retryAfterHeader, String errorBody) {
+    if (Boolean.TRUE.equals(CAPTURE_ACTIVE.get())) {
+      CAPTURED_HTTP_ERROR.set(
+          new CapturedHttpError(statusCode, statusMessage, retryAfterHeader, errorBody));
+    }
+  }
+
+  private static void beginHttpErrorCapture() {
+    CAPTURED_HTTP_ERROR.remove();
+    CAPTURE_ACTIVE.set(Boolean.TRUE);
+  }
+
+  private static CapturedHttpError consumeCapturedHttpError() {
+    CapturedHttpError captured = CAPTURED_HTTP_ERROR.get();
+    CAPTURED_HTTP_ERROR.remove();
+    return captured;
+  }
+
+  private static void endHttpErrorCapture() {
+    CAPTURED_HTTP_ERROR.remove();
+    CAPTURE_ACTIVE.remove();
+  }
+
+  private void notifySuccessCallbacks(Batch batch) {
+    for (Message message : batch.batch()) {
+      for (Callback callback : callbacks) {
+        try {
+          callback.success(message);
+        } catch (RuntimeException callbackException) {
+          log.print(
+              ERROR,
+              callbackException,
+              "Success callback threw for message %s.",
+              message.messageId());
+        }
+      }
     }
   }
 
@@ -553,6 +611,7 @@ public class AnalyticsClient {
       client.log.print(VERBOSE, "Uploading batch %s.", batch.sequence());
 
       ScheduledFuture<?> cancelFuture = null;
+      beginHttpErrorCapture();
       try {
         Call<ResponseBody> call = client.service.upload(client.uploadUrl, batch);
         if (remainingMillis > 0) {
@@ -568,39 +627,24 @@ public class AnalyticsClient {
         if (response.isSuccessful()) {
           closeQuietly(response.body());
           client.log.print(VERBOSE, "Uploaded batch %s.", batch.sequence());
-
-          for (Message message : batch.batch()) {
-            for (Callback callback : client.callbacks) {
-              callback.success(message);
-            }
-          }
-
+          client.notifySuccessCallbacks(batch);
           return false;
         }
 
-        int status = response.code();
-        String statusText = resolveStatusText(status, response.message());
-        String retryAfterHeader = response.headers().get("Retry-After");
-        String reason = extractServerReason(readErrorBody(response));
-        if (is5xx(status)) {
-          lastHttpException = new RudderHttpException(status, statusText, reason);
-          retryAfterMillis = parseRetryAfterMillis(retryAfterHeader, System.currentTimeMillis());
-          client.log.print(
-              DEBUG, "Could not upload batch %s due to server error. Retrying.", batch.sequence());
-          return true;
-        } else if (status == 429) {
-          lastHttpException = new RudderHttpException(status, statusText, reason);
-          retryAfterMillis = parseRetryAfterMillis(retryAfterHeader, System.currentTimeMillis());
-          client.log.print(
-              DEBUG, "Could not upload batch %s due to rate limiting. Retrying.", batch.sequence());
-          return true;
-        }
-
-        client.log.print(DEBUG, "Could not upload batch %s. Giving up.", batch.sequence());
-        notifyCallbacksWithException(batch, new RudderHttpException(status, statusText, reason));
-
-        return false;
+        return handleNonSuccessfulResponse(
+            response.code(),
+            response.message(),
+            response.headers().get("Retry-After"),
+            readErrorBody(response));
       } catch (IOException error) {
+        CapturedHttpError captured = consumeCapturedHttpError();
+        if (captured != null) {
+          return handleNonSuccessfulResponse(
+              captured.statusCode,
+              captured.statusMessage,
+              captured.retryAfterHeader,
+              captured.errorBody);
+        }
         lastIoException = error;
         client.log.print(DEBUG, error, "Could not upload batch %s. Retrying.", batch.sequence());
 
@@ -612,10 +656,35 @@ public class AnalyticsClient {
 
         return false;
       } finally {
+        endHttpErrorCapture();
         if (cancelFuture != null) {
           cancelFuture.cancel(false);
         }
       }
+    }
+
+    private boolean handleNonSuccessfulResponse(
+        int status, String rawMessage, String retryAfterHeader, String rawErrorBody) {
+      String statusText = resolveStatusText(status, rawMessage);
+      String reason = extractServerReason(rawErrorBody);
+      if (is5xx(status)) {
+        lastHttpException = new RudderHttpException(status, statusText, reason);
+        retryAfterMillis = parseRetryAfterMillis(retryAfterHeader, System.currentTimeMillis());
+        client.log.print(
+            DEBUG, "Could not upload batch %s due to server error. Retrying.", batch.sequence());
+        return true;
+      } else if (status == 429) {
+        lastHttpException = new RudderHttpException(status, statusText, reason);
+        retryAfterMillis = parseRetryAfterMillis(retryAfterHeader, System.currentTimeMillis());
+        client.log.print(
+            DEBUG, "Could not upload batch %s due to rate limiting. Retrying.", batch.sequence());
+        return true;
+      }
+
+      client.log.print(DEBUG, "Could not upload batch %s. Giving up.", batch.sequence());
+      notifyCallbacksWithException(batch, new RudderHttpException(status, statusText, reason));
+
+      return false;
     }
 
     @Override
@@ -632,6 +701,21 @@ public class AnalyticsClient {
                 ? TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
                 : 0L;
         if (deadlineNanos > 0 && attempt > 0 && remainingMillis <= 0) {
+          Exception pendingFailure = buildExhaustedException(attemptsMade, false);
+          if (client.scheduleDelayedRetry(
+              batch,
+              backo,
+              maxRetries - attempt,
+              attemptsMade,
+              maxRetryCycleMillis,
+              0L,
+              pendingFailure)) {
+            client.log.print(
+                DEBUG,
+                "Scheduled delayed retry for batch %s after cycle deadline elapsed.",
+                batch.sequence());
+            return;
+          }
           budgetExceeded = true;
           break;
         }
@@ -643,7 +727,8 @@ public class AnalyticsClient {
           break;
         }
 
-        long sleepMillis = retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attemptsMade - 1);
+        long sleepMillis =
+            retryAfterMillis > 0 ? retryAfterMillis : backo.backoff(attemptsMade - 1);
         if (deadlineNanos > 0) {
           remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
           if (remainingMillis <= 0 || sleepMillis > remainingMillis) {

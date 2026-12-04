@@ -1,5 +1,6 @@
 package com.rudderstack.sdk.java.analytics;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -12,14 +13,27 @@ import com.rudderstack.sdk.java.analytics.TestUtils.MessageBuilderTest;
 import com.rudderstack.sdk.java.analytics.internal.AnalyticsClient;
 import com.rudderstack.sdk.java.analytics.messages.Message;
 import com.rudderstack.sdk.java.analytics.messages.MessageBuilder;
+import com.rudderstack.sdk.java.analytics.messages.TrackMessage;
 import com.squareup.burst.BurstJUnit4;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.OkHttpClient;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -149,5 +163,101 @@ public class RudderAnalyticsTest {
     while (!service.isShutdown() || !service.isTerminated()) {}
 
     verify(spy, times(counter.get())).enqueue(any(Message.class));
+  }
+
+  @Test
+  public void stalled401ResponseBodyPreservesStatusAndDoesNotRetry() throws Exception {
+    AtomicInteger requestCount = new AtomicInteger();
+    CountDownLatch releaseServer = new CountDownLatch(1);
+    ServerSocket serverSocket = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+    ExecutorService serverExecutor = Executors.newCachedThreadPool();
+    serverExecutor.submit(
+        () -> {
+          while (!serverSocket.isClosed()) {
+            try {
+              Socket socket = serverSocket.accept();
+              requestCount.incrementAndGet();
+              serverExecutor.submit(
+                  () -> {
+                    try (Socket clientSocket = socket) {
+                      BufferedReader reader =
+                          new BufferedReader(
+                              new InputStreamReader(
+                                  clientSocket.getInputStream(), StandardCharsets.UTF_8));
+                      int contentLength = 0;
+                      String line;
+                      while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                        if (line.toLowerCase().startsWith("content-length:")) {
+                          contentLength = Integer.parseInt(line.substring(15).trim());
+                        }
+                      }
+                      char[] bodyBuf = new char[contentLength];
+                      int totalRead = 0;
+                      while (totalRead < contentLength) {
+                        int n = reader.read(bodyBuf, totalRead, contentLength - totalRead);
+                        if (n == -1) break;
+                        totalRead += n;
+                      }
+                      OutputStream out = clientSocket.getOutputStream();
+                      String partial = "{\"error\":\"invalid write key\"}";
+                      String responseHead =
+                          "HTTP/1.1 401 Unauthorized\r\n"
+                              + "Content-Type: application/json\r\n"
+                              + "Content-Length: 500\r\n"
+                              + "Connection: close\r\n\r\n"
+                              + partial;
+                      out.write(responseHead.getBytes(StandardCharsets.UTF_8));
+                      out.flush();
+                      releaseServer.await(5, TimeUnit.SECONDS);
+                    } catch (Exception ignored) {
+                      // Socket closed when client times out or test finishes.
+                    }
+                  });
+            } catch (IOException ignored) {
+              break;
+            }
+          }
+        });
+
+    CountDownLatch callbackLatch = new CountDownLatch(1);
+    AtomicReference<Throwable> failureRef = new AtomicReference<>();
+    OkHttpClient shortCallClient =
+        new OkHttpClient.Builder().callTimeout(400, TimeUnit.MILLISECONDS).build();
+
+    RudderAnalytics realAnalytics =
+        RudderAnalytics.builder("write-key")
+            .setDataPlaneUrl("http://127.0.0.1:" + serverSocket.getLocalPort())
+            .client(shortCallClient)
+            .retries(1)
+            .flushQueueSize(1)
+            .callback(
+                new Callback() {
+                  @Override
+                  public void success(Message message) {
+                    callbackLatch.countDown();
+                  }
+
+                  @Override
+                  public void failure(Message message, Throwable throwable) {
+                    failureRef.set(throwable);
+                    callbackLatch.countDown();
+                  }
+                })
+            .build();
+    try {
+      realAnalytics.enqueue(TrackMessage.builder("Stalled 401").userId("user-1"));
+      assertThat(callbackLatch.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(requestCount.get()).isEqualTo(1);
+      assertThat(failureRef.get()).isInstanceOf(RudderHttpException.class);
+      RudderHttpException httpError = (RudderHttpException) failureRef.get();
+      assertThat(httpError.getStatusCode()).isEqualTo(401);
+      assertThat(httpError.getStatusText()).isEqualTo("Unauthorized");
+      assertThat(httpError.getReason()).isEqualTo("invalid write key");
+    } finally {
+      releaseServer.countDown();
+      realAnalytics.shutdown();
+      serverSocket.close();
+      serverExecutor.shutdownNow();
+    }
   }
 }
