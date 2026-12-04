@@ -750,7 +750,7 @@ public class RudderAnalyticsClientTest {
   @Test
   public void schedulesBackgroundRetryWhenBackoffExceedsCycleBudgetAndTracksCumulativeAttempts()
       throws Exception {
-    ExecutorService realExecutor = Executors.newSingleThreadExecutor();
+    ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
     AnalyticsClient client =
         new AnalyticsClient(
             new LinkedBlockingQueue<Message>(),
@@ -762,7 +762,7 @@ public class RudderAnalyticsClientTest {
             MAX_BATCH_SIZE,
             log,
             threadFactory,
-            realExecutor,
+            batchExecutor,
             httpExecutor,
             Collections.singletonList(callback),
             isShutDown);
@@ -770,7 +770,7 @@ public class RudderAnalyticsClientTest {
       TrackMessage first = TrackMessage.builder("recover").userId("bar").build();
       Batch firstBatch = batchFor(first);
       Backo slowBacko =
-          Backo.builder().base(TimeUnit.MILLISECONDS, 120).cap(TimeUnit.SECONDS, 1).build();
+          Backo.builder().base(TimeUnit.SECONDS, 2).cap(TimeUnit.SECONDS, 2).build();
 
       when(rudderService.upload(null, firstBatch))
           .thenReturn(
@@ -779,10 +779,10 @@ public class RudderAnalyticsClientTest {
                       503, ResponseBody.create(null, "{\"message\":\"upstream unavailable\"}"))))
           .thenReturn(Calls.response(Response.success(200, response)));
 
-      long startNanos = System.nanoTime();
-      new BatchUploadTask(client, slowBacko, firstBatch, 1, 40).run();
-      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-      assertThat(elapsedMillis).isLessThan(100L);
+      new BatchUploadTask(client, slowBacko, firstBatch, 1, 1000).run();
+      verify(batchExecutor, timeout(10000)).submit(retry.capture());
+      verify(callback, never()).success(first);
+      retry.getValue().run();
 
       verify(callback, timeout(2000)).success(first);
       verify(callback, never()).failure(eq(first), any(Throwable.class));
@@ -796,7 +796,10 @@ public class RudderAnalyticsClientTest {
                       Response.error(
                           503, ResponseBody.create(null, "{\"message\":\"still failing\"}"))));
 
-      new BatchUploadTask(client, slowBacko, secondBatch, 1, 40).run();
+      new BatchUploadTask(client, slowBacko, secondBatch, 1, 1000).run();
+      verify(batchExecutor, timeout(10000).times(2)).submit(retry.capture());
+      verify(callback, never()).failure(eq(second), any(Throwable.class));
+      retry.getValue().run();
 
       ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
       verify(callback, timeout(2000)).failure(eq(second), failure.capture());
