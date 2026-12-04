@@ -242,7 +242,7 @@ public class RudderAnalyticsBuilderTest {
       builder.endpoint(null);
       fail("Should fail for null endpoint");
     } catch (NullPointerException e) {
-      assertThat(e).hasMessage("dataPlaneUrl cannot be null or empty.");
+      assertThat(e).hasMessage("dataPlaneUrl cannot be null.");
     }
   }
 
@@ -251,15 +251,15 @@ public class RudderAnalyticsBuilderTest {
     try {
       builder.endpoint("");
       fail("Should fail for empty endpoint");
-    } catch (NullPointerException e) {
-      assertThat(e).hasMessage("dataPlaneUrl cannot be null or empty.");
+    } catch (IllegalArgumentException e) {
+      assertThat(e).hasMessageContaining("dataPlaneUrl");
     }
 
     try {
       builder.endpoint("  ");
       fail("Should fail for empty endpoint");
-    } catch (NullPointerException e) {
-      assertThat(e).hasMessage("dataPlaneUrl cannot be null or empty.");
+    } catch (IllegalArgumentException e) {
+      assertThat(e).hasMessageContaining("dataPlaneUrl");
     }
   }
 
@@ -268,15 +268,15 @@ public class RudderAnalyticsBuilderTest {
     try {
       builder.setDataPlaneUrl("");
       fail("Should fail for empty dataPlaneUrl");
-    } catch (NullPointerException e) {
-      assertThat(e).hasMessage("dataPlaneUrl cannot be null or empty.");
+    } catch (IllegalArgumentException e) {
+      assertThat(e).hasMessageContaining("dataPlaneUrl");
     }
 
     try {
       builder.setDataPlaneUrl("  ");
       fail("Should fail for empty dataPlaneUrl");
-    } catch (NullPointerException e) {
-      assertThat(e).hasMessage("dataPlaneUrl cannot be null or empty.");
+    } catch (IllegalArgumentException e) {
+      assertThat(e).hasMessageContaining("dataPlaneUrl");
     }
   }
 
@@ -292,7 +292,9 @@ public class RudderAnalyticsBuilderTest {
 
   @Test
   public void invalidDataPlaneUrl() {
-    for (String invalid : new String[] {"not-a-url", "https://", "ftp://dataplane.example.com"}) {
+    for (String invalid : new String[] {"not-a-url", "https://", "ftp://dataplane.example.com",
+        "https://dp.example.com/p?x=1", "https://dp.example.com/p#section",
+        "https://dp.example.com/p?", "https://dp.example.com/p#"}) {
       try {
         RudderAnalytics.builder("foo").setDataPlaneUrl(invalid);
         fail("Should fail for invalid dataPlaneUrl: " + invalid);

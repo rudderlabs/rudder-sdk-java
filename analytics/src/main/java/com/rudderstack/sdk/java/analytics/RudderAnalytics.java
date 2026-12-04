@@ -196,13 +196,16 @@ public class RudderAnalytics {
      * Set the required dataPlaneUrl that this client should upload events to.
      */
     public Builder setDataPlaneUrl(String dataPlaneUrl) {
-      if (dataPlaneUrl == null || dataPlaneUrl.trim().length() == 0) {
-        throw new NullPointerException("dataPlaneUrl cannot be null or empty.");
+      if (dataPlaneUrl == null) {
+        throw new NullPointerException("dataPlaneUrl cannot be null.");
       }
       HttpUrl parsedBase = HttpUrl.parse(dataPlaneUrl.trim());
       if (parsedBase == null) {
         throw new IllegalArgumentException(
             "dataPlaneUrl must be a valid HTTP or HTTPS URL: " + dataPlaneUrl);
+      }
+      if (parsedBase.query() != null || parsedBase.fragment() != null) {
+        throw new IllegalArgumentException("dataPlaneUrl cannot contain a query or fragment.");
       }
       this.endpoint = parsedBase.newBuilder().addPathSegments(DEFAULT_PATH).build();
       return this;
