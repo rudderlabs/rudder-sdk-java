@@ -3,8 +3,9 @@ package com.rudderstack.sdk.java.analytics;
 import static java.lang.Thread.MIN_PRIORITY;
 
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
 
@@ -36,7 +37,20 @@ class Platform {
   }
 
   ExecutorService defaultNetworkExecutor() {
-    return Executors.newSingleThreadExecutor(defaultThreadFactory());
+    // Uploads normally run one at a time. A second thread can serve the next batch
+    // if the previous call remains stuck after cancellation.
+    ThreadFactory factory = defaultThreadFactory();
+    return new ThreadPoolExecutor(
+        1,
+        2,
+        60,
+        TimeUnit.SECONDS,
+        new SynchronousQueue<>(),
+        runnable -> {
+          Thread thread = factory.newThread(runnable);
+          thread.setDaemon(true);
+          return thread;
+        });
   }
 
   ThreadFactory defaultThreadFactory() {

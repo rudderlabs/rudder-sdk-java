@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.ResponseBody;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -90,7 +91,13 @@ public class RudderAnalyticsClientTest {
   ThreadFactory threadFactory;
   @Spy LinkedBlockingQueue<Message> messageQueue;
   @Mock RudderService rudderService;
-  @Mock ExecutorService networkExecutor;
+  @Mock ExecutorService batchExecutor;
+  ExecutorService httpExecutor = Executors.newSingleThreadExecutor();
+
+  @After
+  public void stopHttpExecutor() {
+    httpExecutor.shutdownNow();
+  }
   @Mock Callback callback;
   @Mock ResponseBody response;
 
@@ -117,7 +124,8 @@ public class RudderAnalyticsClientTest {
             MAX_BATCH_SIZE,
             log,
             threadFactory,
-            networkExecutor,
+            batchExecutor,
+            httpExecutor,
             Collections.singletonList(callback),
             isShutDown);
   }
@@ -139,8 +147,8 @@ public class RudderAnalyticsClientTest {
 
     client.shutdown();
 
-    verify(networkExecutor).shutdown();
-    verify(networkExecutor).awaitTermination(1, TimeUnit.SECONDS);
+    verify(batchExecutor).shutdown();
+    verify(batchExecutor).awaitTermination(1, TimeUnit.SECONDS);
   }
 
   @Test
@@ -222,7 +230,7 @@ public class RudderAnalyticsClientTest {
     client.flush();
     wait(messageQueue);
 
-    assertThat(captureBatch(networkExecutor).batch()).containsExactly(first, second);
+    assertThat(captureBatch(batchExecutor).batch()).containsExactly(first, second);
   }
 
   @Test
@@ -237,7 +245,7 @@ public class RudderAnalyticsClientTest {
     wait(messageQueue);
 
     // Verify that the executor saw the batch.
-    assertThat(captureBatch(networkExecutor).batch()).hasSize(50);
+    assertThat(captureBatch(batchExecutor).batch()).hasSize(50);
   }
 
   @Test
@@ -253,7 +261,7 @@ public class RudderAnalyticsClientTest {
 
     wait(messageQueue);
 
-    verify(networkExecutor, never()).submit(any(Runnable.class));
+    verify(batchExecutor, never()).submit(any(Runnable.class));
   }
 
   /**
@@ -281,7 +289,8 @@ public class RudderAnalyticsClientTest {
                     MAX_BATCH_SIZE * 4,
                     log,
                     threadFactory,
-                    networkExecutor,
+                    batchExecutor,
+                    httpExecutor,
                     Collections.singletonList(callback),
                     isShutDown);
 
@@ -303,7 +312,7 @@ public class RudderAnalyticsClientTest {
 //     * message batch until the message list is empty, that was forcing the code to make one last
 //     * batch of 1 msg in size bumping the number of times a batch would be submitted from 3 to 4
 //     */
-    verify(networkExecutor, times(3)).submit(any(Runnable.class));
+    verify(batchExecutor, times(3)).submit(any(Runnable.class));
   }
 
   /**
@@ -330,7 +339,7 @@ public class RudderAnalyticsClientTest {
     }
     wait(messageQueue);
     //max queue size of 50 will mean 16 items go in 1 queue
-    verify(networkExecutor, times(1)).submit(any(Runnable.class));
+    verify(batchExecutor, times(1)).submit(any(Runnable.class));
   }
 
   @Test
@@ -345,7 +354,7 @@ public class RudderAnalyticsClientTest {
     wait(messageQueue);
 
     // Verify that the executor didn't see anything.
-    verify(networkExecutor, never()).submit(any(Runnable.class));
+    verify(batchExecutor, never()).submit(any(Runnable.class));
   }
 
   static Batch batchFor(Message message) {
@@ -609,7 +618,7 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
 
     verify(messageQueue, times(0)).put(any(Message.class));
-    verifyNoInteractions(networkExecutor, callback, rudderService);
+    verifyNoInteractions(batchExecutor, callback, rudderService);
   }
 
   @Test
@@ -618,9 +627,9 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
 
     verify(messageQueue).put(STOP);
-    verify(networkExecutor).shutdown();
-    verify(networkExecutor).awaitTermination(1, TimeUnit.SECONDS);
-    verifyNoMoreInteractions(networkExecutor);
+    verify(batchExecutor).shutdown();
+    verify(batchExecutor).awaitTermination(1, TimeUnit.SECONDS);
+    verifyNoMoreInteractions(batchExecutor);
   }
 
   @Test
@@ -632,13 +641,13 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
 
     verify(messageQueue).put(STOP);
-    verify(networkExecutor).shutdown();
-    verify(networkExecutor).awaitTermination(1, TimeUnit.SECONDS);
-    verify(networkExecutor).submit(any(AnalyticsClient.BatchUploadTask.class));
+    verify(batchExecutor).shutdown();
+    verify(batchExecutor).awaitTermination(1, TimeUnit.SECONDS);
+    verify(batchExecutor).submit(any(AnalyticsClient.BatchUploadTask.class));
 
-    InOrder shutdownOrder = inOrder(networkExecutor);
-    shutdownOrder.verify(networkExecutor).submit(any(AnalyticsClient.BatchUploadTask.class));
-    shutdownOrder.verify(networkExecutor).shutdown();
+    InOrder shutdownOrder = inOrder(batchExecutor);
+    shutdownOrder.verify(batchExecutor).submit(any(AnalyticsClient.BatchUploadTask.class));
+    shutdownOrder.verify(batchExecutor).shutdown();
   }
 
   @Test
@@ -754,6 +763,7 @@ public class RudderAnalyticsClientTest {
             log,
             threadFactory,
             realExecutor,
+            httpExecutor,
             Collections.singletonList(callback),
             isShutDown);
     try {
@@ -927,6 +937,7 @@ public class RudderAnalyticsClientTest {
             log,
             threadFactory,
             realExecutor,
+            httpExecutor,
             Collections.singletonList(callback),
             isShutDown);
     try {
@@ -1223,7 +1234,7 @@ public class RudderAnalyticsClientTest {
     // Message is above MSG/BATCH size limit so it should not be put in queue
     verify(messageQueue, never()).put(message);
     // And since it was never in the queue, it was never submitted in batch
-    verify(networkExecutor, never()).submit(any(AnalyticsClient.BatchUploadTask.class));
+    verify(batchExecutor, never()).submit(any(AnalyticsClient.BatchUploadTask.class));
   }
 
   @Test
@@ -1248,7 +1259,7 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
     while (!isShutDown.get()) {}
 
-    verify(networkExecutor, times(1)).submit(any(AnalyticsClient.BatchUploadTask.class));
+    verify(batchExecutor, times(1)).submit(any(AnalyticsClient.BatchUploadTask.class));
   }
 
   /**
@@ -1276,7 +1287,8 @@ public class RudderAnalyticsClientTest {
                     MAX_BATCH_SIZE * 4,
                     log,
                     threadFactory,
-                    networkExecutor,
+                    batchExecutor,
+                    httpExecutor,
                     Collections.singletonList(callback),
                     isShutDown);
 
@@ -1294,7 +1306,7 @@ public class RudderAnalyticsClientTest {
 
     client.shutdown();
     while (!isShutDown.get()) {}
-    verify(networkExecutor, times(1)).submit(any(Runnable.class));
+    verify(batchExecutor, times(1)).submit(any(Runnable.class));
   }
 
   /**
@@ -1317,7 +1329,8 @@ public class RudderAnalyticsClientTest {
                     MAX_BATCH_SIZE * 4,
                     log,
                     threadFactory,
-                    networkExecutor,
+                    batchExecutor,
+                    httpExecutor,
                     Collections.singletonList(callback),
                     isShutDown);
 
@@ -1340,7 +1353,7 @@ public class RudderAnalyticsClientTest {
      * message batch until the message list is empty, that was forcing the code to make one last
      * batch of 1 msg in size bumping the number of times a batch would be submitted from 7 to 8
      */
-    verify(networkExecutor, times(7)).submit(any(Runnable.class));
+    verify(batchExecutor, times(7)).submit(any(Runnable.class));
   }
 
   @Test
@@ -1356,7 +1369,8 @@ public class RudderAnalyticsClientTest {
                     MAX_BATCH_SIZE * 4,
                     log,
                     threadFactory,
-                    networkExecutor,
+                    batchExecutor,
+                    httpExecutor,
                     Collections.singletonList(callback),
                     isShutDown);
 
@@ -1373,7 +1387,7 @@ public class RudderAnalyticsClientTest {
     client.shutdown();
     while (!isShutDown.get()) {}
 
-    verify(networkExecutor, times(19)).submit(any(Runnable.class));
+    verify(batchExecutor, times(19)).submit(any(Runnable.class));
   }
 
   @Test
@@ -1397,7 +1411,8 @@ public class RudderAnalyticsClientTest {
             MAX_BATCH_SIZE,
             log,
             threadFactory,
-            networkExecutor,
+            batchExecutor,
+            httpExecutor,
             Arrays.asList(throwingCallback, healthyCallback),
             isShutDown);
     try {
@@ -1443,6 +1458,7 @@ public class RudderAnalyticsClientTest {
             log,
             threadFactory,
             realNetworkExecutor,
+            httpExecutor,
             Collections.singletonList(callback),
             isShutDown);
     try {
@@ -1672,6 +1688,7 @@ public class RudderAnalyticsClientTest {
         log,
         threadFactory,
         executor,
+        httpExecutor,
         Collections.singletonList(callback),
         isShutDown);
   }
