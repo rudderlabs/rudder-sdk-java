@@ -27,6 +27,7 @@ import okhttp3.ResponseBody;
 import okio.Timeout;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import retrofit2.mock.Calls;
 import retrofit2.Call;
 import retrofit2.Response;
@@ -407,36 +408,29 @@ public class UploadDeadlineTest {
   }
 
   @Test
-  public void checksForExtendedPauseBeforeSending() {
+  public void checksForExtendedPauseBeforeSending() throws Exception {
     AnalyticsClient client =
-        client(
-            (url, b) -> {
-              throw new AssertionError("unexpected call");
-            },
-            Executors.newSingleThreadExecutor());
-    RudderHttpException reason = new RudderHttpException(429, "Too Many Requests", "busy");
-    AtomicInteger sleeps = new AtomicInteger();
-    AtomicBoolean sent = new AtomicBoolean();
+        spy(
+            client(
+                (url, b) -> Calls.response(Response.success(null)),
+                Executors.newSingleThreadExecutor()));
     try {
-      client.pauseDelivery(100, reason);
-      new AnalyticsClient.BatchUploadTask(client, BACKOFF, batch, 0, 3000) {
-        @Override
-        void sleep(long millis) throws InterruptedException {
-          if (sleeps.incrementAndGet() == 1) {
-            client.pauseDelivery(millis + 250, reason);
-          }
-          super.sleep(millis);
-        }
+      // The first wake sees an extension. The second wake sees that the pause has expired.
+      doReturn(100L, 250L, 0L).when(client).remainingPauseMillis();
+      AnalyticsClient.BatchUploadTask task =
+          spy(AnalyticsClient.BatchUploadTask.create(client, batch, 0));
+      doNothing().when(task).sleep(anyLong());
 
-        @Override
-        boolean upload(long budget) {
-          assertThat(client.remainingPauseMillis()).isZero();
-          sent.set(true);
-          return false;
-        }
-      }.run();
-      assertThat(sent.get()).isTrue();
-      assertThat(sleeps.get()).isGreaterThanOrEqualTo(2);
+      task.run();
+
+      InOrder order = inOrder(client, task);
+      order.verify(client).remainingPauseMillis();
+      order.verify(task).sleep(100L);
+      order.verify(client).remainingPauseMillis();
+      order.verify(task).sleep(250L);
+      order.verify(client).remainingPauseMillis();
+      order.verify(task).upload(anyLong());
+      verify(callback).success(message);
     } finally {
       client.shutdown();
     }
