@@ -1132,7 +1132,9 @@ public class AnalyticsClient {
         // A custom interceptor can return its own error body outside our buffering interceptor.
         if (errorBody.source().request(MAX_ERROR_BODY_BYTES)) {
           byte[] bytes = errorBody.source().readByteArray(MAX_ERROR_BODY_BYTES);
-          return ResponseBody.create(bytes, errorBody.contentType()).string();
+          try (ResponseBody prefix = ResponseBody.create(bytes, errorBody.contentType())) {
+            return prefix.string();
+          }
         }
         return errorBody.string();
       } catch (IOException ignored) {
