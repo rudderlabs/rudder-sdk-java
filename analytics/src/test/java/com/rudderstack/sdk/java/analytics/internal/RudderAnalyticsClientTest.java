@@ -155,7 +155,7 @@ public class RudderAnalyticsClientTest {
   public void flushInsertsPoison() throws InterruptedException {
     AnalyticsClient client = newClient();
 
-    client.flush();
+    client.signalFlush();
 
     verify(messageQueue).put(FlushMessage.POISON);
   }
@@ -227,7 +227,7 @@ public class RudderAnalyticsClientTest {
     TrackMessage second = TrackMessage.builder("qaz").userId("qux").build();
     client.enqueue(first);
     client.enqueue(second);
-    client.flush();
+    client.signalFlush();
     wait(messageQueue);
 
     assertThat(captureBatch(batchExecutor).batch()).containsExactly(first, second);
@@ -564,7 +564,7 @@ public class RudderAnalyticsClientTest {
   public void flushWhenNotShutDown() throws InterruptedException {
     AnalyticsClient client = newClient();
 
-    client.flush();
+    client.signalFlush();
     verify(messageQueue).put(POISON);
   }
 
@@ -573,7 +573,7 @@ public class RudderAnalyticsClientTest {
     AnalyticsClient client = newClient();
     isShutDown.set(true);
 
-    client.flush();
+    client.signalFlush();
 
     verify(messageQueue, times(0)).put(any(Message.class));
   }
@@ -1659,7 +1659,7 @@ public class RudderAnalyticsClientTest {
       long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
       assertThat(elapsedMillis)
-          .isLessThan(100L + AnalyticsClient.TRANSPORT_CANCEL_GRACE_MILLIS + 1000L);
+          .isLessThan(1100L);
       assertThat(canceled.get()).isTrue();
       ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
       verify(callback).failure(eq(trackMessage), failure.capture());

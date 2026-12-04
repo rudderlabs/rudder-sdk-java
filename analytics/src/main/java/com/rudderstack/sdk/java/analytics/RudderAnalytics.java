@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -95,9 +96,22 @@ public class RudderAnalytics {
     return client.offer(message);
   }
 
-  /** Flush events in the message queue. */
+  /**
+   * Wait up to 45 seconds for queued uploads. Pending retries continue in the background. See
+   * {@link Callback#retrying} for retained failures. Callbacks should return promptly.
+   */
   public void flush() {
     client.flush();
+  }
+
+  /**
+   * Flush with the same deadline as {@link #flush()} and return a snapshot of retained batches with
+   * a failed attempt, keyed by SDK batch sequence number. Each value describes the latest failure
+   * at handoff. A batch that has never failed has no entry. Callback execution may continue after
+   * the deadline.
+   */
+  public Map<Integer, DeliveryException> flushWithReport() {
+    return client.flush();
   }
 
   /** Stops this instance from processing further requests. */
@@ -452,6 +466,8 @@ public class RudderAnalytics {
       OkHttpClient.Builder builder =
           client
               .newBuilder()
+              .retryOnConnectionFailure(
+                  false) // The SDK owns the attempt budget, including HTTP 408.
               .addInterceptor(new AnalyticsRequestInterceptor(writeKey, userAgent))
               .addInterceptor(interceptor)
               .addInterceptor(new ErrorResponseBufferingInterceptor());
@@ -507,8 +523,6 @@ public class RudderAnalytics {
    * error stream cannot obscure the HTTP status code, status text, or Retry-After header.
    */
   static final class ErrorResponseBufferingInterceptor implements Interceptor {
-    private static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
-
     @Override
     public Response intercept(Chain chain) throws IOException {
       // An application interceptor can send several exchanges for one call. Clear the metadata of
@@ -535,7 +549,7 @@ public class RudderAnalytics {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
       byte[] buffer = new byte[1024];
       try (InputStream in = body.byteStream()) {
-        int remaining = MAX_ERROR_BODY_BYTES;
+        int remaining = AnalyticsClient.MAX_ERROR_BODY_BYTES;
         int read;
         while (remaining > 0
             && (read = in.read(buffer, 0, Math.min(buffer.length, remaining))) != -1) {

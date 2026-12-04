@@ -165,6 +165,104 @@ public class RudderAnalyticsTest {
     verify(spy, times(counter.get())).enqueue(any(Message.class));
   }
 
+  @Test(timeout = 5000)
+  public void publicFlushHandsOffLongRetryAndShutdownReportsFinalFailureOnCaller() {
+    okhttp3.OkHttpClient http =
+        new OkHttpClient.Builder()
+            .addInterceptor(
+                chain ->
+                    new okhttp3.Response.Builder()
+                        .request(chain.request())
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(408)
+                        .message("Request Timeout")
+                        .header("Retry-After", "90")
+                        .body(okhttp3.ResponseBody.create(null, "still busy"))
+                        .build())
+            .build();
+    AtomicReference<DeliveryException> retrying = new AtomicReference<>();
+    AtomicReference<DeliveryException> end = new AtomicReference<>();
+    AtomicReference<Thread> endThread = new AtomicReference<>();
+    Callback callback =
+        new Callback() {
+          @Override
+          public void retrying(Message m, DeliveryException e) {
+            retrying.set(e);
+          }
+
+          @Override
+          public void failure(Message m, Throwable e) {
+            end.set((DeliveryException) e);
+            endThread.set(Thread.currentThread());
+          }
+
+          @Override
+          public void success(Message m) {
+            throw new AssertionError("Unexpected success");
+          }
+        };
+    RudderAnalytics client =
+        RudderAnalytics.builder("key")
+            .setDataPlaneUrl("https://example.com")
+            .client(http)
+            .callback(callback)
+            .build();
+    try {
+      client.enqueue(TrackMessage.builder("event").userId("u"));
+      assertThat(client.flushWithReport().values()).containsExactly(retrying.get());
+      assertThat(retrying.get().isFinal()).isFalse();
+      assertThat(end.get()).isNull();
+    } finally {
+      client.shutdown();
+    }
+    assertThat(end.get().isFinal()).isTrue();
+    assertThat(end.get().getAttempts()).isEqualTo(1);
+    assertThat(endThread.get()).isSameAs(Thread.currentThread());
+  }
+
+  @Test
+  public void countsEveryHttp408AndCapsDiagnosticsAt64KiB() throws Exception {
+    byte[] body = new byte[70 * 1024];
+    java.util.Arrays.fill(body, (byte) 'x');
+    com.sun.net.httpserver.HttpServer server =
+        com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+    AtomicInteger requests = new AtomicInteger();
+    server.createContext(
+        "/v1/batch",
+        exchange -> {
+          requests.incrementAndGet();
+          exchange.sendResponseHeaders(408, body.length);
+          try (OutputStream out = exchange.getResponseBody()) {
+            out.write(body);
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+    Callback callback = org.mockito.Mockito.mock(Callback.class);
+    RudderAnalytics analytics =
+        RudderAnalytics.builder("key")
+            .setDataPlaneUrl("http://127.0.0.1:" + server.getAddress().getPort())
+            .retries(1)
+            .callback(callback)
+            .build();
+    try {
+      analytics.enqueue(TrackMessage.builder("event").userId("u"));
+      analytics.flush();
+      org.mockito.ArgumentCaptor<Throwable> error =
+          org.mockito.ArgumentCaptor.forClass(Throwable.class);
+      verify(callback).failure(any(), error.capture());
+      RudderHttpException failure = (RudderHttpException) error.getValue();
+      assertThat(failure.getAttempts()).isEqualTo(2);
+      assertThat(failure.getReason())
+          .isEqualTo(new String(body, 0, 64 * 1024, StandardCharsets.UTF_8));
+      assertThat(requests.get()).isEqualTo(2);
+    } finally {
+      analytics.shutdown();
+      server.stop(0);
+    }
+  }
+
   @Test
   public void stalled401ResponseBodyPreservesStatusAndDoesNotRetry() throws Exception {
     AtomicInteger requestCount = new AtomicInteger();
