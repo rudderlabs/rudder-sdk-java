@@ -115,7 +115,10 @@ public class RudderAnalyticsTest {
   public void threadSafeTest(MessageBuilderTest builder)
       throws NoSuchFieldException, IllegalAccessException, InterruptedException {
     // we want to test if msgs get lost during a multithreaded env
-    RudderAnalytics analytics = RudderAnalytics.builder("testWriteKeyForIssue321").build();
+    RudderAnalytics analytics =
+        RudderAnalytics.builder("testWriteKeyForIssue321")
+            .setDataPlaneUrl("https://dataplane.example.com")
+            .build();
     // So we just want to spy on the client of an Analytics  object created normally
     Field clientField = analytics.getClass().getDeclaredField("client");
     clientField.setAccessible(true);
