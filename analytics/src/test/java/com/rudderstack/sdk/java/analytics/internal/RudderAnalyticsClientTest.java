@@ -43,6 +43,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.ResponseBody;
 import org.junit.Before;
@@ -1373,5 +1374,86 @@ public class RudderAnalyticsClientTest {
     while (!isShutDown.get()) {}
 
     verify(networkExecutor, times(19)).submit(any(Runnable.class));
+  }
+
+  @Test
+  public void throwingSuccessCallbackDoesNotInvokeFailureCallback() {
+    Callback throwingCallback = Mockito.mock(Callback.class);
+    Callback healthyCallback = Mockito.mock(Callback.class);
+    TrackMessage trackMessage = TrackMessage.builder("success-throws").userId("bar").build();
+    Batch batch = batchFor(trackMessage);
+    Mockito.doThrow(new IllegalStateException("boom"))
+        .when(throwingCallback)
+        .success(trackMessage);
+
+    AnalyticsClient client =
+        new AnalyticsClient(
+            messageQueue,
+            null,
+            rudderService,
+            50,
+            TimeUnit.HOURS.toMillis(1),
+            1,
+            MAX_BATCH_SIZE,
+            log,
+            threadFactory,
+            networkExecutor,
+            Arrays.asList(throwingCallback, healthyCallback),
+            isShutDown);
+    try {
+      when(rudderService.upload(null, batch)).thenReturn(Calls.response(response));
+
+      new BatchUploadTask(client, BACKO, batch, 1).run();
+
+      verify(throwingCallback).success(trackMessage);
+      verify(throwingCallback, never()).failure(any(Message.class), any(Throwable.class));
+      verify(healthyCallback).success(trackMessage);
+      verify(healthyCallback, never()).failure(any(Message.class), any(Throwable.class));
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  public void lateWakeFromBackoffSchedulesRemainingAttemptInNewCycle() {
+    ExecutorService realNetworkExecutor = Executors.newSingleThreadExecutor();
+    AnalyticsClient client =
+        new AnalyticsClient(
+            messageQueue,
+            null,
+            rudderService,
+            50,
+            TimeUnit.HOURS.toMillis(1),
+            1,
+            MAX_BATCH_SIZE,
+            log,
+            threadFactory,
+            realNetworkExecutor,
+            Collections.singletonList(callback),
+            isShutDown);
+    try {
+      TrackMessage trackMessage = TrackMessage.builder("late-wake").userId("bar").build();
+      Batch batch = batchFor(trackMessage);
+      AtomicInteger calls = new AtomicInteger();
+      when(rudderService.upload(null, batch))
+          .thenAnswer(
+              invocation -> {
+                if (calls.incrementAndGet() == 1) {
+                  return Calls.response(
+                      Response.error(503, ResponseBody.create(null, "{\"error\":\"busy\"}")));
+                }
+                return Calls.response(response);
+              });
+
+      Backo tightBacko = Backo.builder().base(TimeUnit.MILLISECONDS, 50).factor(1).build();
+      new BatchUploadTask(client, tightBacko, batch, 1, 55).run();
+
+      verify(callback, timeout(2000)).success(trackMessage);
+      verify(callback, never()).failure(any(Message.class), any(Throwable.class));
+      assertThat(calls.get()).isEqualTo(2);
+    } finally {
+      client.shutdown();
+      realNetworkExecutor.shutdownNow();
+    }
   }
 }
