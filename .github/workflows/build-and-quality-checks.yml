@@ -1,6 +1,8 @@
 name: Build & Code Quality Checks
 
 on:
+  push:
+    branches: [ 'master' ]
   pull_request:
     branches: [ 'master', 'develop' ]
     types: [ 'opened', 'reopened', 'synchronize' ]
