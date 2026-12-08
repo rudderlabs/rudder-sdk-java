@@ -103,12 +103,10 @@ jobs:
           path: |
             analytics-core/target/pmd.xml
             analytics-core/target/cpd.xml
-            analytics-core/target/reports/pmd.html
-            analytics-core/target/reports/cpd.html
+            analytics-core/target/reports/
             analytics/target/pmd.xml
             analytics/target/cpd.xml
-            analytics/target/reports/pmd.html
-            analytics/target/reports/cpd.html
+            analytics/target/reports/
 
       - name: Checkstyle lint checking
         run: mvn checkstyle:checkstyle
