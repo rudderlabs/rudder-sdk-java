@@ -394,11 +394,36 @@
                             <goal>prepare-agent</goal>
                         </goals>
                     </execution>
+                    <!-- Invoked after reactor tests finish so analytics tests covering analytics-core
+                         are included in per-module XML reports imported by SonarCloud. -->
                     <execution>
-                        <id>jacoco-report</id>
+                        <id>jacoco-merge</id>
+                        <phase>none</phase>
+                        <goals>
+                            <goal>merge</goal>
+                        </goals>
+                        <configuration>
+                            <destFile>${maven.multiModuleProjectDirectory}/target/jacoco-merged.exec</destFile>
+                            <fileSets>
+                                <fileSet>
+                                    <directory>${maven.multiModuleProjectDirectory}</directory>
+                                    <includes>
+                                        <include>analytics-core/target/jacoco.exec</include>
+                                        <include>analytics/target/jacoco.exec</include>
+                                    </includes>
+                                </fileSet>
+                            </fileSets>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>jacoco-merged-report</id>
+                        <phase>none</phase>
                         <goals>
                             <goal>report</goal>
                         </goals>
+                        <configuration>
+                            <dataFile>${maven.multiModuleProjectDirectory}/target/jacoco-merged.exec</dataFile>
+                        </configuration>
                     </execution>
                     <!-- Fails the build when line coverage is below jacoco.minLineCoverage.
                          Modules without test execution data are skipped. -->

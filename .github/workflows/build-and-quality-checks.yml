@@ -78,6 +78,11 @@ jobs:
 #          message: 'commit badge'
 #          add: '*.svg'
 
+      - name: Generate merged coverage reports
+        run: |
+          mvn --batch-mode -N org.jacoco:jacoco-maven-plugin:merge@jacoco-merge
+          mvn --batch-mode -pl analytics-core,analytics org.jacoco:jacoco-maven-plugin:report@jacoco-merged-report
+
       - name: Upload coverage report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -96,8 +101,14 @@ jobs:
         with:
           name: PMD lint report
           path: |
-            analytics-core/target/site
-            analytics/target/site
+            analytics-core/target/pmd.xml
+            analytics-core/target/cpd.xml
+            analytics-core/target/reports/pmd.html
+            analytics-core/target/reports/cpd.html
+            analytics/target/pmd.xml
+            analytics/target/cpd.xml
+            analytics/target/reports/pmd.html
+            analytics/target/reports/cpd.html
 
       - name: Checkstyle lint checking
         run: mvn checkstyle:checkstyle
@@ -108,7 +119,9 @@ jobs:
           name: Checklist lint report
           path: |
             analytics-core/target/site
+            !analytics-core/target/site/jacoco/**
             analytics/target/site
+            !analytics/target/site/jacoco/**
 
       - name: Set up JDK 21 for Sonar analysis
         uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
