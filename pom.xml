@@ -394,6 +394,12 @@
                             <goal>prepare-agent</goal>
                         </goals>
                     </execution>
+                    <execution>
+                        <id>jacoco-report</id>
+                        <goals>
+                            <goal>report</goal>
+                        </goals>
+                    </execution>
                     <!-- Fails the build when line coverage is below jacoco.minLineCoverage.
                          Modules without test execution data are skipped. -->
                     <execution>

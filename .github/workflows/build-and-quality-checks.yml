@@ -83,7 +83,8 @@ jobs:
         with:
           name: Coverage report
           path: |
-            analytics-cli/target/site/jacoco-aggregate/
+            analytics-core/target/site/jacoco/
+            analytics/target/site/jacoco/
 
       - name: PMD lint checking
         run: |
