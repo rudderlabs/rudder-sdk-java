@@ -43,13 +43,13 @@ RudderAnalytics analytics = RudderAnalytics
 
 `analytics.flush()` now waits for batches queued before the call, including uploads already in flight. One 45-second deadline covers queue admission, waiting for workers, active requests, and backoff across all those batches. Flush can finish earlier when delivery completes or when every outstanding batch has its next retry scheduled at or beyond the deadline. The client continues delivery in the background.
 
-Call `analytics.flushWithReport()` to use the same wait and receive a read-only snapshot keyed by SDK batch sequence number. Each entry describes the latest failed attempt for one retained batch. An active first attempt has no failure to report. Use the terminal callbacks to track delivery of individual messages.
+Override `Callback.retrying` to learn about batches that are still retrying when `flush()` returns. A batch whose first attempt is still active has no failure to report. Use the terminal callbacks to track delivery of individual messages.
 
 ### Callbacks
 
 - Existing `Callback.success` and `Callback.failure` handlers receive only terminal outcomes. Each message receives one terminal callback.
 - Override the new default method `Callback.retrying(Message, DeliveryException)` to receive diagnostics for messages retained at flush return. A retrying report has `getKind() == RETRYING` and `isFinal() == false`. Leave resubmission to the client.
-- The SDK queues retrying callbacks before returning. It waits for them only within the remaining foreground budget. A slow callback can finish later. `flushWithReport()` makes the snapshot available to the caller immediately at return. A message's terminal callback follows its retrying callback, including when a callback throws.
+- The SDK queues retrying callbacks before returning. It waits for them only within the remaining foreground budget. A slow callback can finish later. A message's terminal callback follows its retrying callback, including when a callback throws.
 - `DeliveryException` extends `IOException`. It exposes the outcome kind, retry reason, HTTP attempts started, and elapsed milliseconds. Exhaustion of either retry budget produces `RETRY_EXHAUSTED` with `isFinal() == true`. For an HTTP response, `RudderHttpException` also exposes `getStatusCode()`, `getStatusText()`, and `getReason()`. The SDK reads up to 64 KiB of the response body for diagnostics. A transport failure carries its underlying cause and has no HTTP response fields.
 
 ### Retry and shutdown
