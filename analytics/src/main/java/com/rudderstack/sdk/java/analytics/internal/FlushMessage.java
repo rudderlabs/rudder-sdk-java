@@ -2,6 +2,7 @@ package com.rudderstack.sdk.java.analytics.internal;
 
 import com.rudderstack.sdk.java.analytics.messages.Message;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -9,7 +10,10 @@ import javax.annotation.Nullable;
 class FlushMessage implements Message {
     static final FlushMessage POISON = new FlushMessage();
 
-    private FlushMessage() {}
+    // The looper takes this snapshot after submitting all batches preceding a public flush.
+    transient List<AnalyticsClient.BatchUploadTask> batches;
+
+    FlushMessage() {}
 
     @Nonnull
     @Override
