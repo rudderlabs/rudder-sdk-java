@@ -21,7 +21,7 @@ public class Main {
     //https://www.rudderstack.com/docs/sources/event-streams/sdks/rudderstack-java-sdk/#initializing-the-rudderstack-client
     final RudderAnalytics analytics =
             RudderAnalytics.builder("write_key")
-                    .setDataPlaneUrl("data_plane_url")
+                    .setDataPlaneUrl("https://your-dataplane-url.example")
                     .plugin(blockingFlush.plugin())
                     .plugin(new LoggingPlugin())
                     .client(createClient())
