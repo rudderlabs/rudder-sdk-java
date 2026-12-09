@@ -45,6 +45,8 @@ implementation 'com.rudderstack.sdk.java.analytics:analytics:x.y.z'
 
 ## Initializing ```RudderClient```
 
+Both the write key and data plane URL are required in v4. If you are upgrading from v3, see [MIGRATION.md](MIGRATION.md).
+
 ```java 
 RudderAnalytics analytics=RudderAnalytics
         .builder("<WRITE_KEY>")
