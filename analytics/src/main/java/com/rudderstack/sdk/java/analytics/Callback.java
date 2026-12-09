@@ -21,6 +21,12 @@ public interface Callback {
     void success(Message message);
 
     /**
+     * Called when flush releases its caller after a failed attempt and the client retains the
+     * message. A later success or final failure follows. Do not resubmit the message.
+     */
+    default void retrying(Message message, DeliveryException failure) {}
+
+    /**
      * Invoked when the library gives up on sending a message.
      *
      * <p>This could be due to exhausting retries, or other unexpected errors. Use the {@code
