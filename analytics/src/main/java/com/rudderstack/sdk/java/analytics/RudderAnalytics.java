@@ -16,7 +16,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -102,16 +101,6 @@ public class RudderAnalytics {
    */
   public void flush() {
     client.flush();
-  }
-
-  /**
-   * Flush with the same deadline as {@link #flush()} and return a snapshot of retained batches with
-   * a failed attempt, keyed by SDK batch sequence number. Each value describes the latest failure
-   * at handoff. A batch that has never failed has no entry. Callback execution may continue after
-   * the deadline.
-   */
-  public Map<Integer, DeliveryException> flushWithReport() {
-    return client.flush();
   }
 
   /** Stops this instance from processing further requests. */

@@ -209,7 +209,8 @@ public class RudderAnalyticsTest {
             .build();
     try {
       client.enqueue(TrackMessage.builder("event").userId("u"));
-      assertThat(client.flushWithReport().values()).containsExactly(retrying.get());
+      client.flush();
+      assertThat(retrying.get()).isNotNull();
       assertThat(retrying.get().isFinal()).isFalse();
       assertThat(end.get()).isNull();
     } finally {
