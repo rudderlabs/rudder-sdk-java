@@ -16,6 +16,7 @@ import java.util.concurrent.Phaser;
  * <pre><code>
  * BlockingFlush blockingFlush = BlockingFlush.create();
  * RudderAnalytics analytics = RudderAnalytics.builder(writeKey)
+ *      .setDataPlaneUrl(dataPlaneUrl)
  *      .plugin(blockingFlush.plugin())
  *      .build();
  *

@@ -125,7 +125,6 @@ public class RudderAnalytics {
 
   /** Fluent API for creating {@link RudderAnalytics} instances. */
   public static class Builder {
-    private static final String DEFAULT_ENDPOINT = "https://hosted.rudderlabs.com/";
     private static final String DEFAULT_PATH = "v1/batch";
     private static final String DEFAULT_USER_AGENT = "analytics-java/" + AnalyticsVersion.get();
     private static final int MESSAGE_QUEUE_MAX_BYTE_SIZE = 1024 * 500;
@@ -184,10 +183,9 @@ public class RudderAnalytics {
     }
 
     /**
-     * Set an endpoint (host only) that this client should upload events to. Uses {@code
-     * http://hosted.rudderlabs.com} by default.
+     * Set a data plane URL that this client should upload events to.
      *
-     * &#064;Deprecated  use {@link #setDataPlaneUrl(String)}
+     * @deprecated use {@link #setDataPlaneUrl(String)}
      */
     @Deprecated
     public Builder endpoint(String endpoint) {
@@ -195,16 +193,21 @@ public class RudderAnalytics {
     }
 
     /**
-     * Set a dataPlaneUrl that this client should upload events to.
+     * Set the required dataPlaneUrl that this client should upload events to.
      */
     public Builder setDataPlaneUrl(String dataPlaneUrl) {
-      if (dataPlaneUrl == null || dataPlaneUrl.trim().length() == 0) {
-        throw new NullPointerException("dataPlaneUrl cannot be null or empty.");
+      if (dataPlaneUrl == null) {
+        throw new NullPointerException("dataPlaneUrl cannot be null.");
       }
-      if (! dataPlaneUrl.endsWith("/")){
-        dataPlaneUrl += "/";
+      HttpUrl parsedBase = HttpUrl.parse(dataPlaneUrl.trim());
+      if (parsedBase == null) {
+        throw new IllegalArgumentException(
+            "dataPlaneUrl must be a valid HTTP or HTTPS URL: " + dataPlaneUrl);
       }
-      this.endpoint = HttpUrl.parse(dataPlaneUrl + DEFAULT_PATH);
+      if (parsedBase.query() != null || parsedBase.fragment() != null) {
+        throw new IllegalArgumentException("dataPlaneUrl cannot contain a query or fragment.");
+      }
+      this.endpoint = parsedBase.newBuilder().addPathSegments(DEFAULT_PATH).build();
       return this;
     }
 
@@ -218,16 +221,20 @@ public class RudderAnalytics {
     }
 
     /**
-     * Set an endpoint (host and prefix) that this client should upload events to. Uses {@code
-     *https://hosted.rudderlabs.com/v1} by default.
+     * Set a full upload URL (host and path) that this client should upload events to.
      *
-     * Segment compatibility
+     * Segment compatibility.
      */
     public Builder setUploadURL(String uploadURL) {
       if (uploadURL == null || uploadURL.trim().length() == 0) {
         throw new NullPointerException("Upload URL cannot be null or empty.");
       }
-      this.uploadURL = HttpUrl.parse(uploadURL);
+      HttpUrl parsed = HttpUrl.parse(uploadURL.trim());
+      if (parsed == null) {
+        throw new IllegalArgumentException(
+            "uploadURL must be a valid HTTP or HTTPS URL: " + uploadURL);
+      }
+      this.uploadURL = parsed;
       return this;
     }
 
@@ -379,13 +386,12 @@ public class RudderAnalytics {
               .registerTypeAdapter(Date.class, new ISO8601DateAdapter()) //
               .create();
 
-      if (endpoint == null) {
-        if (uploadURL != null) {
-          endpoint = uploadURL;
-        } else {
-          endpoint = HttpUrl.parse(DEFAULT_ENDPOINT + DEFAULT_PATH);
-        }
+      HttpUrl resolvedEndpoint = endpoint != null ? endpoint : uploadURL;
+      if (resolvedEndpoint == null) {
+        throw new IllegalStateException(
+            "dataPlaneUrl must be configured via setDataPlaneUrl(String) or setUploadURL(String).");
       }
+      endpoint = resolvedEndpoint;
 
       if (client == null) {
         client = Platform.get().defaultClient(this.gzip);
@@ -460,10 +466,17 @@ public class RudderAnalytics {
 
       client = builder.build();
 
+      HttpUrl retrofitBaseUrl =
+          new HttpUrl.Builder()
+              .scheme(endpoint.scheme())
+              .host(endpoint.host())
+              .port(endpoint.port())
+              .build();
+
       Retrofit restAdapter =
           new Retrofit.Builder()
               .addConverterFactory(GsonConverterFactory.create(gson))
-              .baseUrl(DEFAULT_ENDPOINT)
+              .baseUrl(retrofitBaseUrl)
               .client(client)
               .build();
 
