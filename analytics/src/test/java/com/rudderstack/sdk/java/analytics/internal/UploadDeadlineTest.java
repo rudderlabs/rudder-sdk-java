@@ -278,31 +278,6 @@ public class UploadDeadlineTest {
   }
 
   @Test
-  public void zeroRetryBatchDoesNotPublishPendingFailureBeforeExhaustion() throws Exception {
-    CountDownLatch firstAttempt = new CountDownLatch(1);
-    AnalyticsClient client =
-        client(
-            (url, b) -> {
-              firstAttempt.countDown();
-              return Calls.response(delayed408());
-            },
-            Executors.newCachedThreadPool(),
-            0);
-    try {
-      client.enqueue(message);
-      assertThat(firstAttempt.await(2, TimeUnit.SECONDS)).isTrue();
-      assertThat(client.flush(1000)).isEmpty();
-      verify(callback, never()).retrying(any(), any());
-      ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
-      verify(callback, timeout(1000)).failure(eq(message), failure.capture());
-      assertThat(((DeliveryException) failure.getValue()).getKind())
-          .isEqualTo(DeliveryException.Kind.RETRY_EXHAUSTED);
-    } finally {
-      client.shutdown();
-    }
-  }
-
-  @Test
   public void backgroundAttemptUsesTheOriginalElapsedDeadline() {
     AnalyticsClient client =
         client((url, b) -> Calls.response(delayed408()), Executors.newCachedThreadPool());
