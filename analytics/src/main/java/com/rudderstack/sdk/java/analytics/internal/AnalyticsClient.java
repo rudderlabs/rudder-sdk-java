@@ -1024,9 +1024,6 @@ public class AnalyticsClient {
               captured.errorBody);
         }
         attemptFailure = result.failure;
-        synchronized (this) {
-          latestFailure = attemptFailure;
-        }
         client.log.print(
             DEBUG, result.failure, "Could not upload batch %s. Retrying.", batch.sequence());
 
@@ -1046,9 +1043,6 @@ public class AnalyticsClient {
       String reason = extractServerReason(rawErrorBody);
       attemptFailure = new RudderHttpException(status, statusText, reason);
       if (is5xx(status) || status == 408 || status == 429) {
-        synchronized (this) {
-          latestFailure = attemptFailure;
-        }
         retryAfterMillis = parseRetryAfterMillis(retryAfterHeader, System.currentTimeMillis());
         return true;
       }
