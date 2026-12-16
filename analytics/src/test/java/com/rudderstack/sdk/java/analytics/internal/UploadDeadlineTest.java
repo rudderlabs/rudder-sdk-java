@@ -249,17 +249,22 @@ public class UploadDeadlineTest {
             })
         .when(callback)
         .retrying(any(), any());
+    CountDownLatch firstAttempt = new CountDownLatch(1);
     AtomicBoolean initial = new AtomicBoolean(true);
     AnalyticsClient client =
         client(
-            (url, b) ->
-                initial.getAndSet(false)
-                    ? Calls.response(delayed408())
-                    : Calls.response(Response.success(null)),
+            (url, b) -> {
+              if (initial.getAndSet(false)) {
+                firstAttempt.countDown();
+                return Calls.response(delayed408());
+              }
+              return Calls.response(Response.success(null));
+            },
             Executors.newCachedThreadPool(),
             1);
     try {
       client.enqueue(message);
+      assertThat(firstAttempt.await(2, TimeUnit.SECONDS)).isTrue();
       long start = System.nanoTime();
       assertThat(client.flush(300).values()).hasSize(1);
       assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(800L);
