@@ -37,10 +37,16 @@ public class RudderAnalyticsHttpIntegrationTest implements Callback {
   private final List<String> failures = new CopyOnWriteArrayList<>();
   private final List<Throwable> errors = new CopyOnWriteArrayList<>();
   private final CountDownLatch firstRequest = new CountDownLatch(1);
+  private CountDownLatch callbacks;
   private HttpServer server;
   private RudderAnalytics analytics;
 
   private void start(int firstStatus) throws IOException {
+    start(firstStatus, 1);
+  }
+
+  private void start(int firstStatus, int expectedCallbacks) throws IOException {
+    callbacks = new CountDownLatch(expectedCallbacks);
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext(
         "/",
@@ -85,17 +91,19 @@ public class RudderAnalyticsHttpIntegrationTest implements Callback {
   @Override
   public void success(Message message) {
     successes.add(message.messageId());
+    callbacks.countDown();
   }
 
   @Override
   public void failure(Message message, Throwable throwable) {
     failures.add(message.messageId());
     errors.add(throwable);
+    callbacks.countDown();
   }
 
   @Test
   public void queueThresholdUploadsAuthenticatedGzipBatch() throws Exception {
-    start(200);
+    start(200, 2);
     analytics.enqueue(
         TrackMessage.builder("Order Completed")
             .messageId("track-id")
@@ -109,6 +117,7 @@ public class RudderAnalyticsHttpIntegrationTest implements Callback {
     // Observe the automatic upload before shutdown can trigger a flush.
     assertThat(firstRequest.await(10, SECONDS)).as("Queue threshold triggered upload").isTrue();
     analytics.shutdown();
+    assertThat(callbacks.await(10, SECONDS)).as("Delivered batch callbacks").isTrue();
 
     assertThat(errors).isEmpty();
     assertThat(successes).containsExactly("track-id", "identify-id");
@@ -201,6 +210,7 @@ public class RudderAnalyticsHttpIntegrationTest implements Callback {
     start(200);
     analytics.enqueue(TrackMessage.builder("Pending").userId("user-1").messageId("shutdown-id"));
     analytics.shutdown();
+    assertThat(callbacks.await(10, SECONDS)).as("Delivered shutdown callback").isTrue();
 
     assertPartialBatch("shutdown-id");
   }
