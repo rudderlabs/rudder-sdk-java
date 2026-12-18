@@ -2,7 +2,7 @@ name: Build & Code Quality Checks
 
 on:
   push:
-    branches: [ 'master' ]
+    branches: [ 'master', 'v4.0.0' ]
   pull_request:
     branches: [ 'master', 'develop', 'v4.0.0' ]
     types: [ 'opened', 'reopened', 'synchronize' ]
@@ -132,3 +132,41 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar -Dsonar.projectKey=rudderlabs_rudder-sdk-java
+
+  # The library targets Java 8, and unit_test_and_build runs the tests on JDK 17 for every PR.
+  # This job runs them on the other LTS JDKs on pushes only. JDK 8 cannot run the tests (Mockito 5 needs Java 11+).
+  jdk_compatibility_tests:
+    name: JDK ${{ matrix.java }} tests
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [11, 21]
+
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@fa2e9d605c4eeb9fcad4c99c224cee0c6c7f3594 # v2.16.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
+        with:
+          java-version: ${{ matrix.java }}
+          distribution: 'zulu'
+
+      - name: Cache local Maven repository
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Run tests
+        run: mvn --batch-mode --no-transfer-progress verify
