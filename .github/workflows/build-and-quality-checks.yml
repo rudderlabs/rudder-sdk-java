@@ -141,7 +141,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        java: [11, 21]
+        java: [11, 21, 25]
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
