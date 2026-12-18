@@ -1,5 +1,15 @@
 # Changelog
 
+## [3.1.9](https://github.com/rudderlabs/rudder-sdk-java/compare/v3.1.8...v3.1.9) (2026-12-18)
+
+
+### Miscellaneous
+
+* add loopback http integration tests ([#195](https://github.com/rudderlabs/rudder-sdk-java/issues/195)) ([09bfbf0](https://github.com/rudderlabs/rudder-sdk-java/commit/09bfbf0d7a053faa79a075814d4d7d54559680e4))
+* generate JaCoCo XML reports for SonarCloud import (SDK-7509) ([#193](https://github.com/rudderlabs/rudder-sdk-java/issues/193)) ([1d1d87d](https://github.com/rudderlabs/rudder-sdk-java/commit/1d1d87ddbe78cdad2bcc1afa08983aa68ffc3381))
+* run build and sonarcloud analysis on master pushes ([#191](https://github.com/rudderlabs/rudder-sdk-java/issues/191)) ([40b652d](https://github.com/rudderlabs/rudder-sdk-java/commit/40b652d1eb6a1e49ece10ccd4bba2ffb6a755a3c))
+* run tests on jdk 11 and 21 ([#197](https://github.com/rudderlabs/rudder-sdk-java/issues/197)) ([214120e](https://github.com/rudderlabs/rudder-sdk-java/commit/214120ec0e9fca69cf17ee19b9c432d5741a8b8b))
+
 ## [3.1.8](https://github.com/rudderlabs/rudder-sdk-java/compare/v3.1.7...v3.1.8) (2026-11-27)
 
 
