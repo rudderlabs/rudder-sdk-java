@@ -2,7 +2,7 @@ name: Build & Code Quality Checks
 
 on:
   push:
-    branches: [ 'master' ]
+    branches: [ 'master', 'v4.0.0' ]
   pull_request:
     branches: [ 'master', 'develop', 'v4.0.0' ]
     types: [ 'opened', 'reopened', 'synchronize' ]
@@ -133,10 +133,11 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar -Dsonar.projectKey=rudderlabs_rudder-sdk-java
 
-  # The library targets Java 8, and unit_test_and_build runs the tests on JDK 17.
-  # This job runs them on the other LTS JDKs. JDK 8 cannot run the tests (Mockito 5 needs Java 11+).
+  # The library targets Java 8, and unit_test_and_build runs the tests on JDK 17 for every PR.
+  # This job runs them on the other LTS JDKs on pushes only. JDK 8 cannot run the tests (Mockito 5 needs Java 11+).
   jdk_compatibility_tests:
     name: JDK ${{ matrix.java }} tests
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
